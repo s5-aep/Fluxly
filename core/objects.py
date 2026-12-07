@@ -16,13 +16,14 @@ from sympy.parsing.sympy_parser import (
 EPS_0: float = 8.8541878128e-12
 K_COULOMB: float = 1.0 / (4.0 * math.pi * EPS_0)
 
-# Холст по умолчанию от -10 до 10 м -> 0.1 м даёт разумную точность без взрыва числа элементов
+# Холст по умолчанию от -10 до 10 м -> 0.1 м даёт разумную точность 
 DEFAULT_MAX_DL: float = 0.1
 _MIN_MAX_DL: float = 1e-6
-# Предохранитель от совсем безумного ввода (например, max_dl = 1e-12 на огромной кривой)
+# Предохранитель количества дл
 _MAX_PIECES: int = 2_000_000
+_MAX_JUMP_METERS: float = 40.0
 
-_T_ROUGH_FORMULA: np.ndarray = np.linspace(0.0, 1.0, 256)
+_T_ROUGH_FORMULA: np.ndarray = np.linspace(0.0, 1.0, 512)
 _T_ROUGH_BEZIER: np.ndarray = np.linspace(0.0, 1.0, 32)
 
 _FORMULA_TRANSFORMATIONS = standard_transformations + (
@@ -237,7 +238,7 @@ class ChargeObject(ABC):
         self.is_fixed: bool = bool(is_fixed)
         self.default_max_dl: float = _resolve_max_dl(default_max_dl)
         self._elements_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
-        self._max_cache_size: int = 16
+        self._max_cache_size: int = 3
         self._last_geometry_sig: Optional[tuple[Any, ...]] = None
         self.recalc_count: int = 0 #----------------------------temp cache check
         self.on_recalculate: Optional[Callable[["ChargeObject"], None]] = None #----------------------------temp cache check
@@ -373,10 +374,10 @@ class FormulaCurveCharge(ChargeObject):
         rho_expr: str = "1e-9",
         param_min: float = 0.0,
         param_max: float = 1.0,
-        x_bounds: Optional[tuple[Optional[float], Optional[float]]] = None,
-        y_bounds: Optional[tuple[Optional[float], Optional[float]]] = None,
-        r_bounds: Optional[tuple[Optional[float], Optional[float]]] = None,
-        r_max: Optional[float] = None,
+        x_bounds: Optional[tuple[Optional[float], Optional[float]]] = (-25.0, 25.0),
+        y_bounds: Optional[tuple[Optional[float], Optional[float]]] = (-25.0, 25.0),
+        r_bounds: Optional[tuple[Optional[float], Optional[float]]] = (0, 25.0),
+        r_max: Optional[float] = 25.0,
         x0: float = 0.0,
         y0: float = 0.0,
         default_max_dl: float = DEFAULT_MAX_DL,
@@ -398,7 +399,9 @@ class FormulaCurveCharge(ChargeObject):
             norm_r = (None, float(r_max))
         self.r_bounds = norm_r
         self.total_charge_val: Optional[float] = None if total_charge is None else float(total_charge)
+        self._last_length: float = 0.0
         self.invalidate_cache()
+
 
     def _geometry_signature(self) -> tuple[Any, ...]:
         return (
@@ -415,6 +418,12 @@ class FormulaCurveCharge(ChargeObject):
             None if self.total_charge_val is None else float(self.total_charge_val),
         )
 
+    @property
+    def length(self) -> float:
+        """Длина кривой по текущему/последнему разбиению (без аномальных скачков) - считается в компут_дку."""
+        if self._last_length == 0.0 and not self._elements_cache:
+            self.get_elements()
+        return float(self._last_length)
     @property
     def r_max(self) -> Optional[float]:
         rb = _normalize_bounds(self.r_bounds)
@@ -475,20 +484,34 @@ class FormulaCurveCharge(ChargeObject):
 
         return mask
 
-    def _compute_dq_local(self, x_loc: np.ndarray, y_loc: np.ndarray, dl: np.ndarray) -> np.ndarray:
+    def _compute_dq_local(
+        self,
+        x_loc: np.ndarray,
+        y_loc: np.ndarray,
+        dl: np.ndarray,
+        max_dl: Optional[float] = None,
+    ) -> np.ndarray:
         if len(dl) == 0:
             return np.array([], dtype=float)
-        if self.total_charge_val is not None:
-            total_len = float(np.sum(dl))
-            if total_len <= 0.0:
-                return np.zeros_like(dl)
-            return float(self.total_charge_val) * (dl / total_len)
 
-        s = np.cumsum(dl) - 0.5 * dl
-        p_grid = np.linspace(float(self.param_min), float(self.param_max), len(dl))
+        step = _resolve_max_dl(max_dl, self.default_max_dl)
+        dl_limit = step * 1.2
+        dl_arr = np.asarray(dl, dtype=float)
+        valid_dl = np.isfinite(dl_arr) & (dl_arr > 0.0) & (dl_arr <= dl_limit)
+
+        if self.total_charge_val is not None:
+            total_len = float(np.sum(dl_arr[valid_dl]))
+            if total_len <= 0.0:
+                return np.zeros_like(dl_arr, dtype=float)
+            dq = np.zeros_like(dl_arr, dtype=float)
+            dq[valid_dl] = float(self.total_charge_val) * (dl_arr[valid_dl] / total_len)
+            return dq
+
+        s = np.cumsum(np.where(valid_dl, dl_arr, 0.0)) - 0.5 * np.where(valid_dl, dl_arr, 0.0)
+        p_grid = np.linspace(float(self.param_min), float(self.param_max), len(dl_arr))
         rho = eval_formula(
             self.rho_expr,
-            len(dl),
+            len(dl_arr),
             var_names=("x", "y", "s", "t", "phi", "theta"),
             x=x_loc,
             y=y_loc,
@@ -497,7 +520,10 @@ class FormulaCurveCharge(ChargeObject):
             phi=p_grid,
             theta=p_grid,
         )
-        return rho * dl
+        rho_safe: np.ndarray = np.where(np.isfinite(rho), rho, 0.0)
+        dq: np.ndarray = np.where(valid_dl, rho_safe * dl_arr, 0.0)
+        self._last_length = float(np.sum(dl_arr[valid_dl]))
+        return dq
 
     def get_elements(
         self,
@@ -537,33 +563,80 @@ class FormulaCurveCharge(ChargeObject):
             self._save_to_cache(cache_key, (empty, empty, empty))
             return empty, empty, empty
 
-        p_rough = p_min + (p_max - p_min) * _T_ROUGH_FORMULA
-        x_r, y_r = self._eval_xy_local(p_rough)
-        mask_r = self._local_filter_mask(x_r, y_r)
+       # 1. Строим грубую сетку параметра (256 точек от p_min до p_max)
+        p_rough: np.ndarray = p_min + (p_max - p_min) * _T_ROUGH_FORMULA
 
-        if np.any(mask_r):
-            xr_v = x_r[mask_r]
-            yr_v = y_r[mask_r]
-            if len(xr_v) >= 2:
-                dl_r = np.hypot(np.diff(xr_v), np.diff(yr_v))
-                dl_r = dl_r[np.isfinite(dl_r)]
-                approx_len = float(np.sum(dl_r)) if len(dl_r) > 0 else 0.0
-                max_step_r = float(np.max(dl_r)) if len(dl_r) > 0 else 0.0
-            else:
+        # 2. Вычисляем координаты кривой в грубых точках и проверяем границы (x, y, r, конечность)
+        x_r: np.ndarray
+        y_r: np.ndarray
+        x_r, y_r = self._eval_xy_local(p_rough)
+        mask_r: np.ndarray = self._local_filter_mask(x_r, y_r)
+
+        # Заменяем точки за пределами границ / битые точки на NaN,
+        # чтобы они не считались частью валидной кривой
+        xr_clean: np.ndarray = np.where(mask_r, x_r, np.nan)
+        yr_clean: np.ndarray = np.where(mask_r, y_r, np.nan)
+
+        # Проверяем, есть ли вообще хоть одна валидная точка на кривой
+        has_valid_points: bool = bool(np.any(np.isfinite(xr_clean) & np.isfinite(yr_clean)))
+
+        approx_len: float
+        max_step_r: float
+
+        if len(xr_clean) >= 2:
+            # 3. Считаем шаги между соседними точками грубой сетки:
+            # np.diff(arr) даёт массив длины (N - 1): arr[i+1] - arr[i]
+            dx_r: np.ndarray = np.abs(np.diff(xr_clean))
+            dy_r: np.ndarray = np.abs(np.diff(yr_clean))
+            dl_r: np.ndarray = np.hypot(np.diff(xr_clean), np.diff(yr_clean))
+
+            # 4. Помечаем разрывы ("разорвать связь между точками"):
+            # если шаг не конечный (например, из-за NaN/inf) ИЛИ скачок больше _MAX_JUMP_METERS
+            # по модулю dx, по модулю dy или по длине отрезка dl_r — это разрыв, а не нормальный шаг
+            is_jump: np.ndarray = (
+                (~np.isfinite(dl_r))
+                | (dx_r > _MAX_JUMP_METERS)
+                | (dy_r > _MAX_JUMP_METERS)
+                | (dl_r > _MAX_JUMP_METERS)
+            )
+
+            # Берём только нормальные шаги без разрывов
+            normal_dl: np.ndarray = dl_r[~is_jump]
+
+            if len(normal_dl) > 0:
+                # Суммарная примерная длина валидных кусков кривой
+                approx_len = float(np.sum(normal_dl))
+                # Самый большой нормальный шаг между соседними точками на грубой сетке
+                max_step_r = float(np.max(normal_dl))
+            elif has_valid_points:
+                # Валидные точки есть, но все переходы между ними оказались разрывами
                 approx_len = step
                 max_step_r = step
+            else:
+                approx_len = 0.0
+                max_step_r = 0.0
         else:
-            approx_len = 0.0
-            max_step_r = 0.0
+            # Если точек меньше двух: либо одна валидная точка, либо вообще пусто
+            approx_len = step if has_valid_points else 0.0
+            max_step_r = step if has_valid_points else 0.0
 
         if approx_len == 0.0 and max_step_r == 0.0:
             empty = np.array([], dtype=float)
             self._save_to_cache(cache_key, (empty, empty, empty))
             return empty, empty, empty
 
-        n_by_len = math.ceil(approx_len / step) if approx_len > 0.0 else 1
-        n_by_max = math.ceil((len(_T_ROUGH_FORMULA) - 1) * max_step_r / step) if max_step_r > 0.0 else 1
-        n_samples = min(_MAX_PIECES, max(16, n_by_len * 2, n_by_max * 2))
+        # Сколько нужно точек по примерной длине кривой при шаге step
+        n_by_len: int = math.ceil(approx_len / step) if approx_len > 0.0 else 1
+
+        # Сколько нужно точек по самому большому нормальному шагу на грубой сетке
+        n_by_max: int = (
+            math.ceil((len(_T_ROUGH_FORMULA) - 1) * max_step_r / step)
+            if max_step_r > 0.0
+            else 1
+        )
+
+        # Итоговое число точек плотной сетки (не меньше 16 и не больше _MAX_PIECES)
+        n_samples: int = min(_MAX_PIECES, max(16, n_by_len, n_by_max))
 
         p_dense = np.linspace(p_min, p_max, n_samples + 1)
         x_dense, y_dense = self._eval_xy_local(p_dense)
@@ -575,7 +648,7 @@ class FormulaCurveCharge(ChargeObject):
             max_dl=step,
             keep_mask=keep_mask,
         )
-        dq = self._compute_dq_local(x_loc, y_loc, dl)
+        dq = self._compute_dq_local(x_loc, y_loc, dl, max_dl=step)
 
         self._save_to_cache(cache_key, (x_loc, y_loc, dq))
         return self._globalize(x_loc, y_loc, dq)
