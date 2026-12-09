@@ -20,7 +20,7 @@ K_COULOMB: float = 1.0 / (4.0 * math.pi * EPS_0)
 DEFAULT_MAX_DL: float = 0.1
 _MIN_MAX_DL: float = 1e-6
 # Предохранитель количества дл
-_MAX_PIECES: int = 2_000_000
+_MAX_PIECES: int = 20000
 _MAX_JUMP_METERS: float = 40.0
 
 _T_ROUGH_FORMULA: np.ndarray = np.linspace(0.0, 1.0, 512)
@@ -138,24 +138,28 @@ def _trim_and_resample_polyline(
     y_raw: np.ndarray,
     max_dl: float,
     keep_mask: Optional[np.ndarray] = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    p_raw: Optional[np.ndarray] = None,
+) -> tuple[np.ndarray, ...]:
     """
     1. Отбрасывает лишнее (NaN/Inf и точки, не прошедшие keep_mask) ДО нарезки.
     2. Разбивает оставшиеся валидные участки на элементы длиной не более `max_dl`.
-    Возвращает (x_mid, y_mid, dl).
+    Возвращает (x_mid, y_mid, dl) или (x_mid, y_mid, dl, p_mid), если передан p_raw.
     """
     n = len(x_raw)
+    has_param = p_raw is not None and len(p_raw) == n
+    empty = np.array([], dtype=float)
+
     if n == 0:
-        empty = np.array([], dtype=float)
-        return empty, empty, empty
+        return (empty, empty, empty, empty) if has_param else (empty, empty, empty)
 
     valid = np.isfinite(x_raw) & np.isfinite(y_raw)
+    if has_param:
+        valid &= np.isfinite(p_raw)
     if keep_mask is not None:
         valid &= np.asarray(keep_mask, dtype=bool)
 
     if not np.any(valid):
-        empty = np.array([], dtype=float)
-        return empty, empty, empty
+        return (empty, empty, empty, empty) if has_param else (empty, empty, empty)
 
     padded = np.concatenate(([False], valid, [False]))
     starts = np.flatnonzero(padded[1:] & ~padded[:-1])
@@ -164,6 +168,7 @@ def _trim_and_resample_polyline(
     xs_out: list[np.ndarray] = []
     ys_out: list[np.ndarray] = []
     dls_out: list[np.ndarray] = []
+    ps_out: list[np.ndarray] = []
     total_pieces = 0
 
     for s_idx, e_idx in zip(starts, ends):
@@ -207,12 +212,19 @@ def _trim_and_resample_polyline(
             xs_out.append(x_mid[pos])
             ys_out.append(y_mid[pos])
             dls_out.append(dl[pos])
+            if has_param:
+                seg_p = p_raw[s_idx:e_idx]
+                pts_p = np.concatenate(([seg_p[0]], seg_p[1:][keep]))
+                p_mid = np.interp(s_mid, cum_s, pts_p)
+                ps_out.append(p_mid[pos])
 
     if not dls_out:
-        empty = np.array([], dtype=float)
-        return empty, empty, empty
+        return (empty, empty, empty, empty) if has_param else (empty, empty, empty)
 
+    if has_param:
+        return np.concatenate(xs_out), np.concatenate(ys_out), np.concatenate(dls_out), np.concatenate(ps_out)
     return np.concatenate(xs_out), np.concatenate(ys_out), np.concatenate(dls_out)
+
 
 
 class ChargeObject(ABC):
@@ -334,7 +346,8 @@ class PointCharge(ChargeObject):
         default_max_dl: float = DEFAULT_MAX_DL,
     ) -> None:
         super().__init__(name, x0, y0, is_fixed, default_max_dl=default_max_dl)
-        self.q: float = float(q)
+        q_val = float(q)
+        self.q: float = q_val if math.isfinite(q_val) else 0.0
         self.invalidate_cache()
 
     def get_elements(
@@ -490,40 +503,68 @@ class FormulaCurveCharge(ChargeObject):
         y_loc: np.ndarray,
         dl: np.ndarray,
         max_dl: Optional[float] = None,
+        p_mid: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         if len(dl) == 0:
+            self._last_length = 0.0
             return np.array([], dtype=float)
 
         step = _resolve_max_dl(max_dl, self.default_max_dl)
-        dl_limit = step * 1.2
         dl_arr = np.asarray(dl, dtype=float)
+        pos_dl = dl_arr[np.isfinite(dl_arr) & (dl_arr > 0.0)]
+        # Если сработал лимит _MAX_PIECES, реальный шаг больше step — ориентируемся на медиану
+        typical_dl = float(np.median(pos_dl)) if len(pos_dl) > 0 else step
+        dl_limit = max(step * 2.0, typical_dl * 3.0)
         valid_dl = np.isfinite(dl_arr) & (dl_arr > 0.0) & (dl_arr <= dl_limit)
 
+        safe_dl = np.where(valid_dl, dl_arr, 0.0)
+        total_len = float(np.sum(safe_dl))
+        self._last_length = total_len
+
+        if total_len <= 0.0:
+            return np.zeros_like(dl_arr, dtype=float)
+
         if self.total_charge_val is not None:
-            total_len = float(np.sum(dl_arr[valid_dl]))
-            if total_len <= 0.0:
-                return np.zeros_like(dl_arr, dtype=float)
             dq = np.zeros_like(dl_arr, dtype=float)
-            dq[valid_dl] = float(self.total_charge_val) * (dl_arr[valid_dl] / total_len)
+            dq[valid_dl] = float(self.total_charge_val) * (safe_dl[valid_dl] / total_len)
             return dq
 
-        s = np.cumsum(np.where(valid_dl, dl_arr, 0.0)) - 0.5 * np.where(valid_dl, dl_arr, 0.0)
-        p_grid = np.linspace(float(self.param_min), float(self.param_max), len(dl_arr))
+        n = len(dl_arr)
+        s = np.cumsum(safe_dl) - 0.5 * safe_dl
+
+        if p_mid is not None and len(p_mid) == n:
+            param_vals = np.asarray(p_mid, dtype=float)
+        elif self.mode == "explicit":
+            param_vals = x_loc
+        elif self.mode == "polar":
+            param_vals = np.arctan2(y_loc, x_loc)
+        else:
+            param_vals = np.zeros(n, dtype=float)
+
+        variables: dict[str, np.ndarray] = {
+            "x": x_loc,
+            "y": y_loc,
+            "s": s,
+        }
+        if self.mode == "parametric":
+            variables["t"] = param_vals
+        elif self.mode == "explicit":
+            variables["t"] = param_vals
+        elif self.mode == "polar":
+            variables["phi"] = param_vals
+            variables["theta"] = param_vals
+            variables["t"] = param_vals
+            variables["r"] = np.hypot(x_loc, y_loc)
+
         rho = eval_formula(
             self.rho_expr,
-            len(dl_arr),
-            var_names=("x", "y", "s", "t", "phi", "theta"),
-            x=x_loc,
-            y=y_loc,
-            s=s,
-            t=p_grid,
-            phi=p_grid,
-            theta=p_grid,
+            n,
+            var_names=tuple(variables.keys()),
+            **variables,
         )
         rho_safe: np.ndarray = np.where(np.isfinite(rho), rho, 0.0)
-        dq: np.ndarray = np.where(valid_dl, rho_safe * dl_arr, 0.0)
-        self._last_length = float(np.sum(dl_arr[valid_dl]))
-        return dq
+        return np.where(valid_dl, rho_safe * safe_dl, 0.0)
+
 
     def get_elements(
         self,
@@ -642,13 +683,14 @@ class FormulaCurveCharge(ChargeObject):
         x_dense, y_dense = self._eval_xy_local(p_dense)
 
         keep_mask = self._local_filter_mask(x_dense, y_dense)
-        x_loc, y_loc, dl = _trim_and_resample_polyline(
-            x_dense,
-            y_dense,
-            max_dl=step,
-            keep_mask=keep_mask,
-        )
-        dq = self._compute_dq_local(x_loc, y_loc, dl, max_dl=step)
+        x_loc, y_loc, dl, p_mid = _trim_and_resample_polyline(
+        x_dense,
+        y_dense,
+        max_dl=step,
+        keep_mask=keep_mask,
+        p_raw=p_dense,
+    )
+        dq = self._compute_dq_local(x_loc, y_loc, dl, max_dl=step, p_mid=p_mid)
 
         self._save_to_cache(cache_key, (x_loc, y_loc, dq))
         return self._globalize(x_loc, y_loc, dq)
@@ -850,7 +892,8 @@ class BezierCharge(ChargeObject):
         else:
             s = np.cumsum(dl) - 0.5 * dl
             rho = eval_formula(self.rho_expr, len(dl), var_names=("x", "y", "s"), x=x_loc, y=y_loc, s=s)
-            dq = rho * dl
+            rho_safe = np.where(np.isfinite(rho), rho, 0.0)
+            dq = rho_safe * dl
 
         self._save_to_cache(cache_key, (x_loc, y_loc, dq))
         return self._globalize(x_loc, y_loc, dq)
@@ -952,7 +995,8 @@ class FreehandCharge(ChargeObject):
         else:
             s = np.cumsum(dl) - 0.5 * dl
             rho = eval_formula(self.rho_expr, len(dl), var_names=("x", "y", "s"), x=x_loc, y=y_loc, s=s)
-            dq = rho * dl
+            rho_safe = np.where(np.isfinite(rho), rho, 0.0)
+            dq = rho_safe * dl
 
         self._save_to_cache(cache_key, (x_loc, y_loc, dq))
         return self._globalize(x_loc, y_loc, dq)
