@@ -3,11 +3,18 @@ import random
 import tkinter as tk
 import numpy as np
 
+
+
+
 from core.objects import (
     DEFAULT_MAX_DL,
+    BezierBodyCharge,
     BezierCharge,
+    BodyCharge,
     ChargeObject,
+    FormulaBodyCharge,
     FormulaCurveCharge,
+    FreehandBodyCharge,
     FreehandCharge,
     PointCharge,
 )
@@ -17,13 +24,22 @@ WORLD_MAX: float = 30.0
 BASE_BOUNDS_MIN: float = -10.0
 BASE_BOUNDS_MAX: float = 10.0
 CANVAS_SIZE: int = 1000
-SIDE_PANEL_WIDTH: int = 270
+SIDE_PANEL_WIDTH: int = 300
 HANDLE_RADIUS_PX: int = 7
 PICK_RADIUS_PX: int = 14
-MAX_DOTS_ON_CANVAS: int = 1500
+MAX_DOTS_ON_CANVAS: int = 2500
 
 # (Название, режим, expr1, expr2, p_min, p_max, rho_expr)
 STRESS_PRESETS: list[tuple[str, str, str, str, float, float, str]] = [
+    (
+        "Мега-спираль (ОБРЕЖЕТСЯ)",
+        "parametric",
+        "(0.02 * t) * cos(t)",
+        "(0.02 * t) * sin(t)",
+        0.0,
+        250.0 * math.pi,
+        "1e-9",
+    ),
     (
         "Шизо-пик узкий",
         "parametric",
@@ -31,34 +47,7 @@ STRESS_PRESETS: list[tuple[str, str, str, str, float, float, str]] = [
         "18.0 * exp(-((t - 1.234) / 0.015) ** 2)",
         -6.0,
         6.0,
-        "x^2+y^2",
-    ),
-    (
-        "Шизо-игла + разрыв",
-        "parametric",
-        "2.0 * cos(t)",
-        "12.0 * exp(-((t + 0.777) / 0.012) ** 2) + 0.5 / sin(t)",
-        -4.0,
-        4.0,
-        "1e-9 * x * y",
-    ),
-    (
-        "Спираль (плотная)",
-        "parametric",
-        "(0.12 * t) * cos(t)",
-        "(0.12 * t) * sin(t)",
-        0.0,
-        24.0 * math.pi,
-        "1e-9 * cos(0.5 * t)",
-    ),
-    (
-        "Змейка длинная",
-        "parametric",
-        "0.35 * t - 8.0",
-        "3.5 * sin(2.5 * t)",
-        0.0,
-        45.0,
-        "1e-9 * sin(0.4 * t)",
+        "1e-9 * sin(t)",
     ),
     (
         "Разрыв 1/sin(t)",
@@ -67,16 +56,16 @@ STRESS_PRESETS: list[tuple[str, str, str, str, float, float, str]] = [
         "1.0 / sin(t)",
         -6.0,
         6.0,
-        "1e-9 * t",
+        "5e-9 * tanh(abs(y) - 30)",
     ),
     (
-        "Разрыв tan(t)",
+        "Ступенька sign(t)",
         "parametric",
-        "2.5 * cos(t)",
-        "tan(t)",
-        -1.4,
-        1.4,
-        "1e-9 * y",
+        "t",
+        "3.0 * sign(t)",
+        -4.0,
+        4.0,
+        "1e-9",
     ),
     (
         "Роза лепестки",
@@ -90,6 +79,29 @@ STRESS_PRESETS: list[tuple[str, str, str, str, float, float, str]] = [
 ]
 
 
+def _make_freehand_blob(
+    n_pts: int = 240,
+    base_r: float = 3.0,
+    amp1: float = 0.65,
+    amp2: float = 0.35,
+    close_gap: float = 0.0,
+) -> list[tuple[float, float]]:
+    """Имитирует непрерывный след ручки при рисовании контура."""
+    angles = np.linspace(0.0, 2.0 * math.pi, n_pts, endpoint=False)
+    if close_gap > 0.0:
+        d_theta = min(math.pi, close_gap / max(0.5, base_r))
+        angles = np.linspace(0.0, 2.0 * math.pi - d_theta, n_pts)
+
+    r = base_r + amp1 * np.sin(3.0 * angles) + amp2 * np.cos(5.0 * angles)
+    xs = r * np.cos(angles)
+    ys = r * np.sin(angles)
+
+    pts = [(float(x), float(y)) for x, y in zip(xs, ys)]
+    if close_gap == 0.0:
+        pts.append(pts[0])
+    return pts
+
+
 class CanvasApp:
     def __init__(
         self,
@@ -98,7 +110,7 @@ class CanvasApp:
         max_dl: float = DEFAULT_MAX_DL,
     ) -> None:
         self.root: tk.Tk = root
-        self.root.title("Холст заряженных объектов (-30..30 м) — нормальная сетка")
+        self.root.title("Холст кривых и фигур (-30..30 м) — общий тест")
         self.objects: list[ChargeObject] = objects
         self.max_dl: float = float(max_dl)
         self._flash_job: str | None = None
@@ -237,7 +249,7 @@ class CanvasApp:
         ).pack(fill=tk.X, padx=12, pady=(12, 6))
 
         self.stats_var: tk.StringVar = tk.StringVar(
-            value="Возьми или кликни объект,\nчтобы посмотреть min/max."
+            value="Кликни или потяни центр объекта."
         )
         tk.Label(
             side_panel,
@@ -250,7 +262,7 @@ class CanvasApp:
         ).pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
 
         self.info_var: tk.StringVar = tk.StringVar(
-            value="Тащи кружки центров (x0, y0) мышкой. Цвет точек: красный (+), синий (-)."
+            value="Тащи кружки центров (x0, y0) мышкой. Красный крестик = невалидная фигура."
         )
         tk.Label(
             root,
@@ -278,8 +290,6 @@ class CanvasApp:
         self.update_side_panel()
 
     def clear_objects(self) -> None:
-        """Удаляет все объекты с холста и очищает список."""
-        idx: int
         for idx in range(len(self.objects)):
             self.canvas.delete(self._obj_tag(idx))
         self.objects.clear()
@@ -289,7 +299,6 @@ class CanvasApp:
         self.info_var.set("Холст очищен. Нажми '+ Добавить объект', чтобы создать новый.")
 
     def apply_max_dl(self) -> None:
-        """Применяет введённый шаг dl ко всем объектам и перерисовывает их."""
         raw: str = self.dl_var.get().replace(",", ".").strip()
         try:
             new_dl: float = float(raw)
@@ -307,64 +316,62 @@ class CanvasApp:
         self.info_var.set(f"Общая мелкость разбиения установлена: max_dl = {self.max_dl}")
 
     def _create_new_object(self, idx_num: int) -> ChargeObject:
-        """Создаёт тестовый объект одного из 5 типов."""
-        x0: float = round(random.uniform(-12.0, 12.0), 2)
-        y0: float = round(random.uniform(-12.0, 12.0), 2)
-        kind: int = idx_num % 5
+        x0: float = round(random.uniform(-14.0, 14.0), 2)
+        y0: float = round(random.uniform(-14.0, 14.0), 2)
+        kind: int = idx_num % 6
 
         if kind == 0:
-            return FormulaCurveCharge(
-                name=f"Спираль #{idx_num}",
+            return FormulaBodyCharge(
+                name=f"Диск-фигура #{idx_num}",
                 mode="parametric",
-                expr1="(0.12 * t) * cos(t)",
-                expr2="(0.12 * t) * sin(t)",
+                expr1="3.0 * cos(t)",
+                expr2="3.0 * sin(t)",
                 param_min=0.0,
-                param_max=24.0 * math.pi,
-                rho_expr="1e-9 * sin(0.5 * t)",
+                param_max=2.0 * math.pi,
+                sigma_expr="2e-9 * x",
                 x0=x0,
                 y0=y0,
             )
         if kind == 1:
             return FormulaCurveCharge(
-                name=f"Разрыв #{idx_num}",
+                name=f"Мега-спираль #{idx_num}",
                 mode="parametric",
-                expr1="t - 2.0",
-                expr2="1.0 / sin(t)",
-                param_min=-5.5,
-                param_max=5.5,
-                rho_expr="1e-9 * x",
+                expr1="(0.02 * t) * cos(t)",
+                expr2="(0.02 * t) * sin(t)",
+                param_min=0.0,
+                param_max=220.0 * math.pi,
+                rho_expr="1e-9",
                 x0=x0,
                 y0=y0,
             )
         if kind == 2:
-            return BezierCharge(
-                name=f"Безье-жесть #{idx_num}",
+            return BezierBodyCharge(
+                name=f"Безье-тело #{idx_num}",
                 nodes=[
-                    {"pos": (-2.5, -1.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                    {"pos": (-0.5, 2.5), "handle_in": (0.0, 0.0), "handle_out": (3.5, -4.0)},
-                    {"pos": (1.5, -2.0), "handle_in": (-3.0, 3.5), "handle_out": (1.2, 1.2)},
-                    {"pos": (3.0, 1.5), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
+                    {"pos": (-2.5, -2.0), "handle_in": (-1.0, 0.0), "handle_out": (1.0, 0.0)},
+                    {"pos": (2.5, -2.0), "handle_in": (-1.0, 0.0), "handle_out": (0.0, 1.5)},
+                    {"pos": (0.0, 2.8), "handle_in": (1.5, 0.0), "handle_out": (-1.5, 0.0)},
                 ],
-                rho_expr="1e-9 * y",
+                sigma_expr="3e-9 * y",
                 x0=x0,
                 y0=y0,
             )
         if kind == 3:
-            return FreehandCharge(
-                name=f"Шум-линия #{idx_num}",
-                points=np.array(
-                    [
-                        [-3.0, -1.0],
-                        [-3.0, -1.0],
-                        [-1.2, 2.8],
-                        [-1.2, 2.8],
-                        [0.4, -3.2],
-                        [1.8, 2.2],
-                        [3.5, -1.5],
-                    ],
-                    dtype=float,
-                ),
-                rho_expr="1e-9 * x",
+            return FreehandBodyCharge(
+                name=f"Клякса-рука #{idx_num}",
+                points=_make_freehand_blob(n_pts=220, base_r=2.5, close_gap=0.2),
+                total_charge=8e-9,
+                x0=x0,
+                y0=y0,
+            )
+        if kind == 4:
+            return BezierCharge(
+                name=f"Кривая Безье #{idx_num}",
+                nodes=[
+                    {"pos": (-3.0, -1.0), "handle_in": (0.0, 0.0), "handle_out": (1.5, 3.0)},
+                    {"pos": (3.0, 1.0), "handle_in": (-1.5, -3.0), "handle_out": (0.0, 0.0)},
+                ],
+                rho_expr="2e-9 * sin(s)",
                 x0=x0,
                 y0=y0,
             )
@@ -372,7 +379,6 @@ class CanvasApp:
         return PointCharge(name=f"Точка #{idx_num}", x0=x0, y0=y0, q=q_val)
 
     def add_object(self) -> None:
-        """Добавляет новый объект на холст и сразу рисует его нормальную сетку."""
         self._added_count += 1
         new_obj: ChargeObject = self._create_new_object(self._added_count)
         new_obj.on_recalculate = self.on_object_recalculated
@@ -385,7 +391,6 @@ class CanvasApp:
         self.info_var.set(f"Добавлен объект: {new_obj.name} в ({new_obj.x0:.2f}, {new_obj.y0:.2f})")
 
     def on_object_recalculated(self, obj: ChargeObject) -> None:
-        """Мигает красным индикатором, когда объект реально пересчитал кэш."""
         self.recalc_var.set(f"Пересчитался: {obj.name} (#{obj.recalc_count})")
         self.flag_canvas.itemconfig(self.flag_oval, fill="#e06c75", outline="#ff9ea6")
         if self._flash_job is not None:
@@ -393,15 +398,15 @@ class CanvasApp:
         self._flash_job = self.root.after(500, self._reset_flag)
 
     def _reset_flag(self) -> None:
-        """Возвращает индикатор пересчёта в спокойное состояние."""
         self._flash_job = None
         self.flag_canvas.itemconfig(self.flag_oval, fill="#3b4252", outline="#81a1c1")
 
     def cycle_formula(self) -> None:
-        """Переключает формулу и плотность заряда у первой найденной FormulaCurveCharge."""
-        target: FormulaCurveCharge | None = next(
-            (o for o in self.objects if isinstance(o, FormulaCurveCharge)), None
-        )
+        target: FormulaCurveCharge | None = None
+        if isinstance(self.selected_obj, FormulaCurveCharge):
+            target = self.selected_obj
+        else:
+            target = next((o for o in self.objects if isinstance(o, FormulaCurveCharge)), None)
         if target is None:
             return
         self._preset_idx = (self._preset_idx + 1) % len(STRESS_PRESETS)
@@ -421,28 +426,22 @@ class CanvasApp:
         self.info_var.set(f"Формула -> {label} | rho = {rho_expr}")
 
     def world_to_screen(self, x: float, y: float) -> tuple[float, float]:
-        """Переводит мировые координаты (в метрах) в экранные (в пикселях)."""
         span: float = WORLD_MAX - WORLD_MIN
         sx: float = (x - WORLD_MIN) / span * CANVAS_SIZE
         sy: float = (WORLD_MAX - y) / span * CANVAS_SIZE
         return sx, sy
 
     def screen_to_world(self, sx: float, sy: float) -> tuple[float, float]:
-        """Переводит экранные координаты (в пикселях) в мировые (в метрах)."""
         span: float = WORLD_MAX - WORLD_MIN
         x: float = WORLD_MIN + (sx / CANVAS_SIZE) * span
         y: float = WORLD_MAX - (sy / CANVAS_SIZE) * span
         return x, y
 
     def draw_grid(self) -> None:
-        """Рисует координатную сетку, оси и базовую рамку [-10, 10] м."""
         self.canvas.delete("grid")
-        v: int
         for v in range(-30, 31, 5):
             if v == 0:
                 continue
-            sx: float
-            sy: float
             sx, _ = self.world_to_screen(float(v), 0.0)
             _, sy = self.world_to_screen(0.0, float(v))
             is_major: bool = (v % 10 == 0)
@@ -450,71 +449,22 @@ class CanvasApp:
             self.canvas.create_line(sx, 0, sx, CANVAS_SIZE, fill=color, tags="grid")
             self.canvas.create_line(0, sy, CANVAS_SIZE, sy, fill=color, tags="grid")
 
-            #if is_major:
-                # self.canvas.create_text(
-                #     sx + 3,
-                #     CANVAS_SIZE - 12,
-                #     text=str(v),
-                #     fill="#6c7689",
-                #     anchor="sw",
-                #     font=("Consolas", 8),
-                #     tags="grid",
-                # )
-                # self.canvas.create_text(
-                #     14,
-                #     sy - 3,
-                #     text=str(v),
-                #     fill="#6c7689",
-                #     anchor="sw",
-                #     font=("Consolas", 8),
-                #     tags="grid",
-                # )
-
         bx0, by0 = self.world_to_screen(BASE_BOUNDS_MIN, BASE_BOUNDS_MAX)
         bx1, by1 = self.world_to_screen(BASE_BOUNDS_MAX, BASE_BOUNDS_MIN)
         self.canvas.create_rectangle(
-            bx0,
-            by0,
-            bx1,
-            by1,
-            outline="#3b4252",
-            dash=(4, 4),
-            tags="grid",
+            bx0, by0, bx1, by1, outline="#3b4252", dash=(4, 4), tags="grid"
         )
 
         ox, oy = self.world_to_screen(0.0, 0.0)
         self.canvas.create_line(0, oy, CANVAS_SIZE, oy, fill="#4c566a", width=1.5, tags="grid")
         self.canvas.create_line(ox, 0, ox, CANVAS_SIZE, fill="#4c566a", width=1.5, tags="grid")
-        # self.canvas.create_text(
-        #     CANVAS_SIZE - 10,
-        #     oy - 8,
-        #     text="x (м)",
-        #     fill="#88c0d0",
-        #     anchor="se",
-        #     font=("Consolas", 9),
-        #     tags="grid",
-        # )
-        # self.canvas.create_text(
-        #     ox + 8,
-        #     12,
-        #     text="y (м)",
-        #     fill="#88c0d0",
-        #     anchor="nw",
-        #     font=("Consolas", 9),
-        #     tags="grid",
-        # )
 
     def _obj_tag(self, idx: int) -> str:
-        """Возвращает тег холста для объекта с индексом idx."""
         return f"obj_{idx}"
 
     def _get_normal_points_world(self, obj: ChargeObject) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Возвращает точки нормальной (плотной) сетки и их заряды dq в мировых координатах."""
         empty: np.ndarray = np.array([], dtype=float)
         try:
-            x_world: np.ndarray
-            y_world: np.ndarray
-            dq: np.ndarray
             x_world, y_world, dq = obj.get_elements(max_dl=self.max_dl)
         except Exception:
             return empty, empty, empty
@@ -525,8 +475,9 @@ class CanvasApp:
         return x_world, y_world, dq
 
     def _compute_normal_stats(self, obj: ChargeObject) -> dict[str, object]:
-        """Считает min/max координат, шагов и зарядов по нормальной сетке."""
         px, py, dq = self._get_normal_points_world(obj)
+        is_valid: bool = bool(getattr(obj, "is_valid", True))
+        is_truncated: bool = bool(getattr(obj, "is_truncated", False))
 
         valid: np.ndarray = np.isfinite(px) & np.isfinite(py)
         vx: np.ndarray = px[valid]
@@ -535,8 +486,10 @@ class CanvasApp:
 
         if len(vx) == 0:
             return {
+                "is_valid": is_valid,
+                "is_truncated": is_truncated,
                 "count": 0,
-                "q_total": None,
+                "q_total": 0.0 if is_valid else None,
                 "dq_min": None,
                 "dq_max": None,
                 "x_min": None,
@@ -553,6 +506,8 @@ class CanvasApp:
 
         finite_q: np.ndarray = vdq[np.isfinite(vdq)]
         stats: dict[str, object] = {
+            "is_valid": is_valid,
+            "is_truncated": is_truncated,
             "count": int(len(vx)),
             "q_total": float(np.sum(finite_q)) if len(finite_q) > 0 else 0.0,
             "dq_min": float(np.min(finite_q)) if len(finite_q) > 0 else None,
@@ -585,7 +540,6 @@ class CanvasApp:
         return stats
 
     def _fmt_val(self, val: object) -> str:
-        """Красиво форматирует число для боковой панели."""
         if val is None:
             return "—"
         fval: float = float(val)
@@ -594,7 +548,6 @@ class CanvasApp:
         return f"{fval:.4f}"
 
     def _fmt_charge(self, val: object) -> str:
-        """Форматирует заряд в Кл (в научном формате)."""
         if val is None:
             return "—"
         fval: float = float(val)
@@ -603,24 +556,55 @@ class CanvasApp:
         return f"{fval:+.3e}"
 
     def update_side_panel(self) -> None:
-        """Обновляет правую панель метриками нормальной сетки выбранного объекта."""
         obj: ChargeObject | None = self.drag_obj or self.selected_obj
         if obj is None or obj not in self.objects:
-            self.stats_var.set(
-                "Нет выбранного объекта.\nКликни или потяни центр\nлюбого объекта на холсте."
-            )
+            self.stats_var.set("Нет выбранного объекта.\nКликни или потяни центр объекта.")
             return
 
         s: dict[str, object] = self._compute_normal_stats(obj)
         mode_label: str = "тащу" if obj is self.drag_obj else "выбран"
-        rho_info: str = getattr(obj, "rho_expr", f"q = {getattr(obj, 'q', 0.0):.2e}")
+        valid_flag: bool = bool(s["is_valid"])
+        trunc_flag: bool = bool(s["is_truncated"])
+        is_body: bool = isinstance(obj, BodyCharge)
+        is_point: bool = isinstance(obj, PointCharge)
+
+        if is_body:
+            kind_label = "Фигура (2D)"
+        elif is_point:
+            kind_label = "Точечный заряд (0D)"
+        else:
+            kind_label = "Кривая (1D)"
+
+        if getattr(obj, "total_charge_val", None) is not None:
+            density_info = f"Q_зад = {obj.total_charge_val:+.2e} Кл"  # type: ignore[attr-defined]
+        elif is_body:
+            density_info = f"sigma = {obj.sigma_expr}"
+        else:
+            density_info = getattr(obj, "rho_expr", f"q = {getattr(obj, 'q', 0.0):.2e}")
 
         lines: list[str] = [
             f"Объект ({mode_label}):",
             f"  {obj.name}",
+            f"  тип: {kind_label}",
             f"  центр: ({obj.x0:.2f}, {obj.y0:.2f})",
-            f"  rho: {rho_info}",
+            f"  плотность: {density_info}",
             f"  элементов (dl={self.max_dl}): {s['count']}",
+        ]
+
+        # Специфичные метрики для 2D-фигур vs 1D-кривых
+        if is_body:
+            valid_txt = "ДА (OK)" if valid_flag else "НЕТ (разорвана / не замкнута)"
+            lines.append(f"  валидность: {valid_txt}")
+            lines.append(f"  площадь S: {obj.area:.4f} м^2" if valid_flag else "  площадь S: —")
+            if trunc_flag:
+                lines.append("  обрезка сетки: ДА (> _MAX_PIECES)")
+        elif not is_point:
+            curve_len = float(getattr(obj, "length", 0.0))
+            trunc_txt = "ДА (превышен лимит!)" if trunc_flag else "НЕТ (целиком)"
+            lines.append(f"  длина L: {curve_len:.4f} м")
+            lines.append(f"  обрезана: {trunc_txt}")
+
+        lines.extend([
             "",
             "Заряд (Кл):",
             f"  Q сумм: {self._fmt_charge(s['q_total'])}",
@@ -646,12 +630,11 @@ class CanvasApp:
             "dL длина шага (м):",
             f"  min: {self._fmt_val(s['dl_min'])}",
             f"  max: {self._fmt_val(s['dl_max'])}",
-        ]
+        ])
         self.stats_var.set("\n".join(lines))
 
     @staticmethod
     def _charge_to_color(q: float, max_abs_q: float) -> str:
-        """Возвращает hex-цвет для заряда: синий (-), серый (0), красный (+)."""
         if not math.isfinite(q) or max_abs_q <= 0.0 or abs(q) < 1e-30:
             return "#88c0d0"
         t: float = min(1.0, abs(q) / max_abs_q)
@@ -673,23 +656,22 @@ class CanvasApp:
         tag: str,
         color: str,
         width: float,
-        dash: tuple[int, ...] | None = None,
-        draw_dots: bool = False,
-        dot_radius: float = 2.0,
     ) -> None:
-        """Рисует непрерывные куски ломаной (разрывая линию на NaN/Inf)."""
         if len(xs) == 0:
             return
         valid: np.ndarray = np.isfinite(xs) & np.isfinite(ys)
         span: float = WORLD_MAX - WORLD_MIN
+        max_link: float = max(self.max_dl * 4.0, 1.0)
         start: int = 0
         n: int = len(valid)
         while start < n:
             if not valid[start]:
                 start += 1
                 continue
-            end: int = start
+            end: int = start + 1
             while end < n and valid[end]:
+                if math.hypot(float(xs[end] - xs[end - 1]), float(ys[end] - ys[end - 1])) > max_link:
+                    break
                 end += 1
             fx: np.ndarray = xs[start:end]
             fy: np.ndarray = ys[start:end]
@@ -699,60 +681,34 @@ class CanvasApp:
             if len(fx) >= 2:
                 coords: list[float] = np.column_stack((sxs, sys_)).ravel().tolist()
                 if len(coords) >= 4:
-                    kwargs: dict[str, object] = {
-                        "fill": color,
-                        "width": width,
-                        "smooth": False,
-                        "tags": tag,
-                    }
-                    if dash is not None:
-                        kwargs["dash"] = dash
-                    self.canvas.create_line(*coords, **kwargs)
-
-            if draw_dots:
-                px_dot: float
-                py_dot: float
-                for px_dot, py_dot in zip(sxs, sys_):
-                    self.canvas.create_oval(
-                        px_dot - dot_radius,
-                        py_dot - dot_radius,
-                        px_dot + dot_radius,
-                        py_dot + dot_radius,
-                        fill=color,
-                        outline="",
-                        tags=tag,
+                    self.canvas.create_line(
+                        *coords, fill=color, width=width, smooth=False, tags=tag
                     )
             start = end
 
     def draw_object(self, idx: int, obj: ChargeObject) -> None:
-        """Рисует нормальную сетку объекта с цветовой индикацией заряда, центр и подпись."""
         tag: str = self._obj_tag(idx)
         self.canvas.delete(tag)
 
         is_active: bool = (obj is self.drag_obj) or (obj is self.selected_obj)
-        line_color: str = "#ebcb8b" if is_active else "#4c566a"
+        is_valid: bool = bool(getattr(obj, "is_valid", True))
+        is_truncated: bool = bool(getattr(obj, "is_truncated", False))
+        is_body: bool = isinstance(obj, BodyCharge)
+
+        line_color: str = "#ebcb8b" if is_active else ("#d08770" if is_truncated else "#4c566a")
         line_width: float = 1.8 if is_active else 1.2
 
         px, py, dq = self._get_normal_points_world(obj)
-        q_total: float = 0.0
 
         if len(px) > 0:
             valid_q = dq[np.isfinite(dq)]
-            q_total = float(np.sum(valid_q)) if len(valid_q) > 0 else 0.0
             max_abs_q: float = float(np.max(np.abs(valid_q))) if len(valid_q) > 0 else 0.0
 
-            self._draw_polyline_segments(
-                px,
-                py,
-                tag=tag,
-                color=line_color,
-                width=line_width,
-                dash=None,
-                draw_dots=False,
-            )
+            if not is_body:
+                self._draw_polyline_segments(px, py, tag=tag, color=line_color, width=line_width)
 
             step_draw: int = max(1, math.ceil(len(px) / MAX_DOTS_ON_CANVAS))
-            dot_r: float = 4.5 if len(px) == 1 else 2.5
+            dot_r: float = 4.5 if len(px) == 1 else (2.2 if is_body else 2.5)
             for x_el, y_el, q_el in zip(px[::step_draw], py[::step_draw], dq[::step_draw]):
                 if not (math.isfinite(x_el) and math.isfinite(y_el)):
                     continue
@@ -770,41 +726,43 @@ class CanvasApp:
 
         cx, cy = self.world_to_screen(obj.x0, obj.y0)
         r: float = float(HANDLE_RADIUS_PX + (2 if obj is self.drag_obj else 0))
-        self.canvas.create_oval(
-            cx - r,
-            cy - r,
-            cx + r,
-            cy + r,
-            fill="#d08770"
-            if obj is self.drag_obj
-            else ("#ebcb8b" if obj is self.selected_obj else "#5e81ac"),
-            outline="#eceff4",
-            width=1.5,
-            tags=tag,
-        )
-        # self.canvas.create_text(
-        #     cx + 10,
-        #     cy - 8,
-        #     text=f"{obj.name} ({obj.x0:.2f}, {obj.y0:.2f}) | Q={q_total:+.2e} Кл",
-        #     fill="#eceff4",
-        #     anchor="sw",
-        #     font=("Consolas", 9),
-        #     tags=tag,
-        # )
+
+        if not is_valid:
+            # Красный маркер с крестиком для невалидной фигуры
+            self.canvas.create_oval(
+                cx - r - 2, cy - r - 2, cx + r + 2, cy + r + 2,
+                fill="#bf616a", outline="#eceff4" if is_active else "#ff9ea6", width=2.0, tags=tag
+            )
+            self.canvas.create_line(
+                cx - r + 1, cy - r + 1, cx + r - 1, cy + r - 1,
+                fill="#eceff4", width=1.8, tags=tag
+            )
+            self.canvas.create_line(
+                cx - r + 1, cy + r - 1, cx + r - 1, cy - r + 1,
+                fill="#eceff4", width=1.8, tags=tag
+            )
+        else:
+            # Оранжевый ободок, если кривая была обрезана по _MAX_PIECES
+            outline_col = "#d08770" if is_truncated else "#eceff4"
+            outline_w = 2.5 if is_truncated else 1.5
+            fill_col = (
+                "#d08770"
+                if obj is self.drag_obj
+                else ("#ebcb8b" if obj is self.selected_obj else "#5e81ac")
+            )
+            self.canvas.create_oval(
+                cx - r, cy - r, cx + r, cy + r,
+                fill=fill_col, outline=outline_col, width=outline_w, tags=tag
+            )
 
     def redraw_objects(self) -> None:
-        """Перерисовывает все объекты на холсте."""
-        idx: int
-        obj: ChargeObject
         for idx, obj in enumerate(self.objects):
             self.draw_object(idx, obj)
 
     def on_press(self, event: tk.Event) -> None:
-        """Выбирает объект за центр (x0, y0) и начинает перетаскивание."""
         best_idx: int | None = None
         best_dist: float = float(PICK_RADIUS_PX)
 
-        idx: int
         for idx in range(len(self.objects) - 1, -1, -1):
             obj: ChargeObject = self.objects[idx]
             cx, cy = self.world_to_screen(obj.x0, obj.y0)
@@ -828,7 +786,6 @@ class CanvasApp:
             self.update_side_panel()
 
     def on_drag(self, event: tk.Event) -> None:
-        """Двигает выбранный объект по холсту без пересчёта кэша геометрии."""
         if self.drag_obj is None:
             return
         idx: int = self.objects.index(self.drag_obj)
@@ -848,7 +805,6 @@ class CanvasApp:
         )
 
     def on_release(self, _event: tk.Event) -> None:
-        """Завершает перетаскивание объекта."""
         if self.drag_obj is not None:
             idx: int = self.objects.index(self.drag_obj)
             obj: ChargeObject = self.drag_obj
@@ -856,257 +812,148 @@ class CanvasApp:
             self.draw_object(idx, obj)
             self.update_side_panel()
             self.info_var.set(
-                "Тащи кружки центров (x0, y0) мышкой. Цвет точек: красный (+), синий (-)."
+                "Тащи кружки центров (x0, y0) мышкой. Красный крестик = невалидная фигура."
             )
 
 
-def build_stress_objects() -> list[ChargeObject]:
-    """Создаёт стартовый набор объектов, включая узкий шизо-пик для проверки сетки."""
-    shizo_peak: FormulaCurveCharge = FormulaCurveCharge(
-        name="Шизо-пик",
-        mode="parametric",
-        expr1="t - 1.0",
-        expr2="18.0 * exp(-((t - 1.234) / 0.015) ** 2)",
-        param_min=-6.0,
-        param_max=6.0,
-        rho_expr="1e-9 * sin(t)",
-        x0=0.0,
-        y0=0.0,
-    )
-
+def build_mixed_test_objects() -> list[ChargeObject]:
+    """
+    Общий стенд: и 2D-фигуры (валидные и битые), и 1D-кривые
+    (включая сверхдлинную спираль, которая гарантированно обрежется по _MAX_PIECES!).
+    """
     return [
-        shizo_peak,
-        FormulaCurveCharge(
-            name="Спираль",
+        # --- ВЕРХНИЙ РЯД: 2D ФИГУРЫ ---
+        # 1. Диск R=3.5 м с антисимметричной плотностью sigma = 2e-9 * x -> S ≈ 38.48 м^2, Q ≈ 0
+        FormulaBodyCharge(
+            name="1. Диск (sigma = 2e-9*x)",
             mode="parametric",
-            expr1="(0.12 * t) * cos(t)",
-            expr2="(0.12 * t) * sin(t)",
-            param_min=0.0,
-            param_max=24.0 * math.pi,
-            rho_expr="5/x+5/y",
-            x0=-12.0,
-            y0=12.0,
-        ),
-        FormulaCurveCharge(
-            name="Разрыв 1/sin(t)",
-            mode="parametric",
-            expr1="t - 2.0",
-            expr2="1.0 / sin(t)",
-            param_min=-5.5,
-            param_max=5.5,
-            rho_expr="5/x+5/y",
-            x0=12.0,
-            y0=12.0,
-        ),
-        BezierCharge(
-            name="Безье-жесть",
-            nodes=[
-                {"pos": (-2.5, -1.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (-0.5, 2.5), "handle_in": (0.0, 0.0), "handle_out": (3.5, -4.0)},
-                {"pos": (1.5, -2.0), "handle_in": (-3.0, 3.5), "handle_out": (1.2, 1.2)},
-                {"pos": (3.0, 1.5), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-            ],
-            rho_expr="5/x+5/y",
-            x0=-12.0,
-            y0=-12.0,
-        ),
-        FreehandCharge(
-            name="Шум-линия",
-            points=np.array(
-                [
-                    [-3.0, -1.0],
-                    [-3.0, -1.0],
-                    [-1.2, 2.8],
-                    [-1.2, 2.8],
-                    [0.4, -3.2],
-                    [1.8, 2.2],
-                    [3.5, -1.5],
-                ],
-                dtype=float,
-            ),
-            rho_expr="5/x+5/y",
-            x0=12.0,
-            y0=-12.0,
-        ),
-    ]
-def build_dad_objects() -> list[ChargeObject]:
-    """Собирает надпись 'Я ❤️ ПАПУ' из заряженных объектов для папы."""
-    objs: list[ChargeObject] = []
-
-    # 1. Буква 'Я' слева (x0 = -16, y0 = 0)
-    objs.append(
-        BezierCharge(
-            name="Я",
-            nodes=[
-                {"pos": (-1.5, -3.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (0.8, 0.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (-1.5, 0.0), "handle_in": (0.0, 0.0), "handle_out": (-1.8, 0.0)},
-                {"pos": (-1.5, 3.0), "handle_in": (-1.8, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (1.0, 3.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (1.0, -3.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-            ],
-            rho_expr="2e-9",
-            x0=-16.0,
-            y0=0.0,
-        )
-    )
-
-    # 2. Сердечко (параметрическая формула, x0 = -8.5, y0 = 0)
-    objs.append(
-        FormulaCurveCharge(
-            name="❤️",
-            mode="parametric",
-            expr1="0.22 * 16 * (sin(t) ** 3)",
-            expr2="0.22 * (13 * cos(t) - 5 * cos(2 * t) - 2 * cos(3 * t) - cos(4 * t))",
+            expr1="3.5 * cos(t)",
+            expr2="3.5 * sin(t)",
             param_min=0.0,
             param_max=2.0 * math.pi,
-            rho_expr="5e-9",  # Ярко-красный положительный заряд
-            x0=-8.5,
-            y0=0.3,
-        )
-    )
-
-    # 3. Буква 'П' (x0 = 0, y0 = 0)
-    objs.append(
-        BezierCharge(
-        name="М",
-        nodes=[
-            {"pos": (-2.0, -3.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-            {"pos": (-2.0, 3.0),  "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-            {"pos": (0.0, -0.5),  "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-            {"pos": (2.0, 3.0),   "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-            {"pos": (2.0, -3.0),  "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-        ],
-        rho_expr="2e-9",
-        x0=0.0,  # поменяй координаты куда нужно
-        y0=0.0,
-        )
-    )
-
-    # 4. Буква 'А' (две части: домик + перекладина, x0 = 5.5, y0 = 0)
-    objs.append(
-        BezierCharge(
-            name="А",
+            sigma_expr="2e-9 * x",
+            x0=-19.0,
+            y0=18.0,
+        ),
+        # 2. Сердце с фиксированным общим зарядом Q = +10 нКл
+        FormulaBodyCharge(
+            name="2. Сердце (Q = +10 нКл)",
+            mode="parametric",
+            expr1="0.25 * 16 * (sin(t) ** 3)",
+            expr2="0.25 * (13 * cos(t) - 5 * cos(2 * t) - 2 * cos(3 * t) - cos(4 * t))",
+            param_min=0.0,
+            param_max=2.0 * math.pi,
+            total_charge=10e-9,
+            x0=-6.0,
+            y0=18.0,
+        ),
+        # 3. Замкнутая фигура Безье
+        BezierBodyCharge(
+            name="3. Безье-щит (валидный)",
             nodes=[
-                {"pos": (-1.8, -3.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (0.0, 3.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (1.8, -3.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
+                {"pos": (-3.0, -2.0), "handle_in": (-1.5, 0.0), "handle_out": (1.5, -1.0)},
+                {"pos": (3.0, -2.0), "handle_in": (-1.5, -1.0), "handle_out": (1.5, 1.0)},
+                {"pos": (0.0, 3.5), "handle_in": (2.0, 0.0), "handle_out": (-2.0, 0.0)},
             ],
-            rho_expr="3e-9 * sin(0.7 * x + 0.7 * y)",
-            x0=5.5,
-            y0=0.0,
-        )
-    )
-    objs.append(
-        BezierCharge(
-            name="А-",
-            nodes=[
-                {"pos": (-1.0, -0.5), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (1.0, -0.5), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-            ],
-            rho_expr="3e-9 * sin(0.7 * x + 0.7 * y)",
-            x0=5.5,
-            y0=0.0,
-        )
-    )
+            sigma_expr="2e-9 * y",
+            x0=7.0,
+            y0=18.0,
+        ),
+        # 4. Валидный Freehand (непрерывный след ручки, зазор 0.25 <= 0.5 м)
+        FreehandBodyCharge(
+            name="4. Freehand-клякса",
+            points=_make_freehand_blob(n_pts=240, base_r=2.8, amp1=0.6, amp2=0.3, close_gap=0.25),
+            sigma_expr="-2e-9 * (x + y)",
+            x0=19.0,
+            y0=18.0,
+        ),
 
-    # 5. Вторая буква 'П' (x0 = 11.0, y0 = 0)
-    objs.append(
-            BezierCharge(
-            name="М",
-            nodes=[
-                {"pos": (-2.0, -3.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (-2.0, 3.0),  "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (0.0, -0.5),  "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (2.0, 3.0),   "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (2.0, -3.0),  "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-            ],
+        # --- СРЕДНИЙ РЯД: 1D КРИВЫЕ (В ТОМ ЧИСЛЕ ОБРЕЗАЮЩАЯСЯ!) ---
+        # 5. СВЕРХДЛИННАЯ СПИРАЛЬ: 110 витков до R=4.4 м!
+        # Её полная длина ~ 1520 метров! При dl = 0.05 нужно ~ 30 400 элементов > _MAX_PIECES (20 000).
+        # Сработает предохранитель -> обрезана: ДА, длина L остановится на ~ 1000 м!
+        FormulaCurveCharge(
+            name="5. МЕГА-СПИРАЛЬ (обрежется!)",
+            mode="parametric",
+            expr1="(0.0127 * t) * cos(t)",
+            expr2="(0.0127 * t) * sin(t)",
+            param_min=0.0,
+            param_max=220.0 * math.pi,
+            rho_expr="1e-9 * sin(0.2 * t)",
+            x0=-18.0,
+            y0=1.0,
+        ),
+        # 6. Обычная кривая с разрывом 1-го рода sign(t) (длина строго 8.0 м, не обрезана)
+        FormulaCurveCharge(
+            name="6. Кривая-ступенька sign(t)",
+            mode="parametric",
+            expr1="t",
+            expr2="2.5 * sign(t)",
+            param_min=-4.0,
+            param_max=4.0,
             rho_expr="2e-9",
-            x0=5.0,  # поменяй координаты куда нужно
-            y0=5.0,
-            )
-        )
-
-    # 6. Буква 'У' (x0 = 16.5, y0 = 0)
-    objs.append(
+            x0=-3.0,
+            y0=1.0,
+        ),
+        # 7. Кривая Безье с переменным зарядом по длине дуги s
         BezierCharge(
-            name="У",
+            name="7. S-кривая Безье",
             nodes=[
-                {"pos": (-1.5, 3.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (0.0, 0.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
+                {"pos": (-3.0, -3.0), "handle_in": (0.0, 0.0), "handle_out": (4.0, 0.0)},
+                {"pos": (3.0, 3.0), "handle_in": (-4.0, 0.0), "handle_out": (0.0, 0.0)},
             ],
-            rho_expr="3e-9 * sin(0.7 * x + 0.7 * y)",
-            x0=16.5,
-            y0=0.0,
-        )
-    )
-    objs.append(
-        BezierCharge(
-            name="У-хвост",
-            nodes=[
-                {"pos": (1.5, 3.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-                {"pos": (-1.2, -3.0), "handle_in": (0.0, 0.0), "handle_out": (0.0, 0.0)},
-            ],
-            rho_expr="2e-9",
-            x0=16.5,
-            y0=0.0,
-        )
-    )
-    for i in range(25):
-        rx = random.uniform(-25.0, 25.0)
-        # Ставим только сверху (y > 6) или снизу (y < -6), чтобы не закрывать буквы по центру
-        ry = random.uniform(7.0, 25.0) if i % 2 == 0 else random.uniform(-25.0, -7.0)
-        rho = "5e-9" if i % 2 == 0 else "-5e-9"  # чередуем красный и синий
+            rho_expr="3e-9 * cos(0.8 * s)",
+            x0=11.0,
+            y0=1.0,
+        ),
+        # 8. Открытая кривая от руки (FreehandCharge)
+        FreehandCharge(
+            name="8. Зигзаг от руки (кривая)",
+            points=np.array(
+                [[-2.5, -2.5], [-1.0, 2.5], [0.5, -2.0], [2.0, 2.5], [3.0, -1.5]],
+                dtype=float,
+            ),
+            total_charge=-6e-9,
+            x0=21.0,
+            y0=1.0,
+        ),
 
-        if i % 3 == 0:
-            s = random.uniform(0.08, 0.16)
-            objs.append(
-                FormulaCurveCharge(
-                    name=f"Сердце_{i}",
-                    mode="parametric",
-                    expr1=f"{s} * 16 * (sin(t) ** 3)",
-                    expr2=f"{s} * (13 * cos(t) - 5 * cos(2 * t) - 2 * cos(3 * t) - cos(4 * t))",
-                    param_min=0.0,
-                    param_max=2.0 * math.pi,
-                    rho_expr="5e-9 * cos(t)",
-                    x0=rx,
-                    y0=ry,
-                )
-            )
-        elif i % 3 == 1:
-            a = random.uniform(1.2, 2.8)
-            objs.append(
-                FormulaCurveCharge(
-                    name=f"Астроида_{i}",
-                    mode="parametric",
-                    expr1=f"{a} * (cos(t) ** 3)",
-                    expr2=f"{a} * (sin(t) ** 3)",
-                    param_min=0.0,
-                    param_max=2.0 * math.pi,
-                    rho_expr="5e-9 * cos(t)",
-                    x0=rx,
-                    y0=ry,
-                )
-            )
-        else:
-            r = random.uniform(0.6, 1.8)
-            objs.append(
-                FormulaCurveCharge(
-                    name=f"Круг_{i}",
-                    mode="polar",
-                    expr1=f"4.0 * cos(7 * phi)",
-                    param_min=0.0,
-                    param_max=2.0 * math.pi,
-                    rho_expr="5e-9 * cos(t)",
-                    x0=rx,
-                    y0=ry,
-                )
-            )
+        # --- НИЖНИЙ РЯД: НЕВАЛИДНЫЕ ФИГУРЫ И ТОЧЕЧНЫЙ ЗАРЯД ---
+        # 9. Невалидная дуга (зазор > 0.5 м -> валидность: НЕТ)
+        FormulaBodyCharge(
+            name="9. БИТАЯ дуга (не замкнута)",
+            mode="parametric",
+            expr1="3.2 * cos(t)",
+            expr2="3.2 * sin(t)",
+            param_min=0.0,
+            param_max=1.5 * math.pi,
+            sigma_expr="5e-9",
+            x0=-15.0,
+            y0=-17.0,
+        ),
+        # 10. Невалидная фигура с внутренним разрывом sign(sin(t))
+        FormulaBodyCharge(
+            name="10. БИТОЕ тело с разрывом",
+            mode="parametric",
+            expr1="3.0 * cos(t)",
+            expr2="3.0 * sin(t) + 2.0 * sign(sin(t))",
+            param_min=0.0,
+            param_max=2.0 * math.pi,
+            sigma_expr="5e-9",
+            x0=0.0,
+            y0=-17.0,
+        ),
+        # 11. Одиночный точечный заряд для полной картины
+        PointCharge(
+            name="11. Точечный заряд +5 нКл",
+            x0=15.0,
+            y0=-17.0,
+            q=5e-9,
+        ),
+    ]
 
-
-    return objs
 
 if __name__ == "__main__":
     root: tk.Tk = tk.Tk()
-    app: CanvasApp = CanvasApp(root, build_dad_objects(), max_dl=0.05)
+    app: CanvasApp = CanvasApp(root, build_mixed_test_objects(), max_dl=0.05)
     root.mainloop()

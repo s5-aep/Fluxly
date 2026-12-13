@@ -2,3 +2,4 @@ PyQt6
 numpy
 matplotlib
 sympy
+numba
