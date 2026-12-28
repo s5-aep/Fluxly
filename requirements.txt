@@ -1,5 +1,4 @@
-PyQt6
 numpy
-matplotlib
 sympy
 numba
+PySide6-Essentials>=6.6

@@ -1,3 +1,4 @@
+from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from functools import lru_cache
@@ -13,21 +14,12 @@ from sympy.parsing.sympy_parser import (
 )
 from numba import njit
 
-# Электрическая постоянная в вакууме (Ф/м) и коэффициент k = 1 / (4 * pi * eps_0)
-EPS_0: float = 8.8541878128e-12
-K_COULOMB: float = 1.0 / (4.0 * math.pi * EPS_0)
+from dataclasses import dataclass, field
+import re
+from .constants import EPS_0, K_COULOMB
+from .settings import get_settings, AppSettings, DiscretizationSettings, RefinementSettings
 
-# Холст по умолчанию от -10 до 10 м -> 0.1 м даёт разумную точность
-DEFAULT_MAX_DL: float = 0.1
-_MIN_MAX_DL: float = 1e-6
-# Предохранитель количества элементов (дл или ячеек dS)
-_MAX_PIECES: int = 20000
-_MAX_JUMP_METERS: float = 40.0
-_MAX_CONTOUR_GAP: float = 0.5
-
-_T_ROUGH_FORMULA: np.ndarray = np.linspace(0.0, 1.0, 512)
-_T_ROUGH_BEZIER: np.ndarray = np.linspace(0.0, 1.0, 32)
-
+DEFAULT_MAX_DL: float = DiscretizationSettings().default_max_dl
 _FORMULA_TRANSFORMATIONS = standard_transformations + (
     implicit_multiplication_application,
     convert_xor,
@@ -47,17 +39,15 @@ def _normalize_bounds(
     )
 
 
-def _resolve_max_dl(max_dl: Optional[float], fallback: float = DEFAULT_MAX_DL) -> float:
-    """Возвращает корректную положительную величину максимального шага dl."""
-    raw = fallback if max_dl is None else max_dl
-    val = float(raw)
-    if not math.isfinite(val) or val <= 0.0:
-        return max(_MIN_MAX_DL, float(fallback))
-    return max(_MIN_MAX_DL, val)
+def _resolve_max_dl(max_dl: Optional[float], fallback: Optional[float] = None) -> float:
+    cfg: DiscretizationSettings = get_settings().discretization
+    value: float = cfg.default_max_dl if fallback is None else fallback
+    if max_dl is not None and math.isfinite(float(max_dl)) and float(max_dl) > 0:
+        value = float(max_dl)
+    return max(cfg.min_max_dl, value)
 
 
-@lru_cache(maxsize=256)
-def parse_math_expression(
+def _compile_expression(
     expr_str: str,
     var_names: tuple[str, ...] = ("t",),
 ) -> Callable[..., np.ndarray]:
@@ -82,11 +72,67 @@ def parse_math_expression(
     local_dict.setdefault("e", sp.E)
     local_dict.setdefault("E", sp.E)
 
+    # Ограничиваем синтаксис арифметикой и известными математическими функциями.
+    if not re.fullmatch(r"[a-zA-Z0-9+*/^().,% \t-]+", cleaned) or re.search(
+        r"[a-zA-Z]\s*\.|\.\s*[a-zA-Z]", cleaned
+    ):
+        raise ValueError("Недопустимый символ в формуле")
+    functions: tuple[str, ...] = (
+        "sin",
+        "cos",
+        "tan",
+        "cot",
+        "sec",
+        "csc",
+        "asin",
+        "acos",
+        "atan",
+        "atan2",
+        "acot",
+        "sinh",
+        "cosh",
+        "tanh",
+        "asinh",
+        "acosh",
+        "atanh",
+        "sqrt",
+        "exp",
+        "log",
+        "ln",
+        "Abs",
+        "sign",
+        "floor",
+        "ceiling",
+        "Min",
+        "Max",
+        "Heaviside",
+        "erf",
+        "sinc",
+        "Mod",
+    )
+    local_dict.update({key: getattr(sp, key) for key in functions})
+    local_dict["abs"] = sp.Abs
+    local_dict["tg"] = sp.tan
+    local_dict["ctg"] = sp.cot
     parsed: sp.Expr = parse_expr(
         cleaned,
         local_dict=local_dict,
+        global_dict={
+            "__builtins__": {},
+            "Integer": sp.Integer,
+            "Float": sp.Float,
+            "Rational": sp.Rational,
+            "Symbol": sp.Symbol,
+            "factorial": sp.factorial,
+        },
         transformations=_FORMULA_TRANSFORMATIONS,
     )
+    if parsed in (sp.zoo, sp.oo, -sp.oo, sp.nan):
+        return lambda *args, **kwargs: np.asarray(np.nan, dtype=float)
+    if not isinstance(parsed, sp.Expr) or parsed.free_symbols - set(
+        local_dict[name] for name in ordered_vars
+    ):
+        raise ValueError("Неизвестная переменная в формуле")
     symbols = [local_dict[name] for name in ordered_vars]
     raw_func = sp.lambdify(symbols, parsed, modules=["numpy"])
 
@@ -101,9 +147,23 @@ def parse_math_expression(
                 vals.append(0.0)
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             res = raw_func(*vals)
+        if np.iscomplexobj(res):
+            res = np.where(np.imag(res) == 0, np.real(res), np.nan)
         return np.asarray(res, dtype=float)
 
+    _wrapped.symbolic = parsed
     return _wrapped
+
+
+_compiled = lru_cache(maxsize=get_settings().performance.formula_cache_size)(_compile_expression)
+
+
+def parse_math_expression(expr_str: str, var_names: tuple[str, ...] = ("t",)) -> Callable[..., Array]:
+    global _compiled
+    size: int = get_settings().performance.formula_cache_size
+    if _compiled.cache_parameters()["maxsize"] != size:
+        _compiled = lru_cache(maxsize=size)(_compile_expression)
+    return _compiled(expr_str, var_names)
 
 
 def eval_formula(
@@ -135,975 +195,257 @@ def eval_formula(
     return out
 
 
-def _trim_and_resample_polyline(
-    x_raw: np.ndarray,
-    y_raw: np.ndarray,
-    max_dl: float,
-    keep_mask: Optional[np.ndarray] = None,
-    p_raw: Optional[np.ndarray] = None,
-    max_jump: Optional[float] = None,
-) -> tuple[Any, ...]:
+Array = np.ndarray
+Triple = tuple[Array, Array, Array]
+
+
+@dataclass
+class _Geometry:
+    """Вес элемента — длина dl, площадь dS или единица для точечного заряда."""
+
+    x: Array
+    y: Array
+    weights: Array
+    param: Optional[Array] = None
+    ends: tuple[int, ...] = ()
+    effective: float = 0.0
+    gaps: bool = False
+    limited: bool = False
+    sampling: bool = False
+    error: Optional[str] = None
+
+    trace: Optional[tuple[Array, Array, Optional[Array]]] = None
+    measure: float = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.measure = float(self.weights.sum())
+
+
+@dataclass
+class _Entry:
+    geometry: _Geometry
+    signature: tuple[Any, ...] = ()
+    dq: Optional[Array] = None
+    total: float = 0.0
+    poles: list[tuple[float, float]] = field(default_factory=list)
+    bad_density: bool = False
+    error: Optional[str] = None
+
+
+def _empty(message: str, gaps: bool = False, sampling: bool = False, limited: bool = False) -> _Geometry:
+    a: Array = np.empty(0)
+    return _Geometry(a, a, a, error=message, gaps=gaps, sampling=sampling, limited=limited)
+
+
+class _BrokenContour(ValueError):
+    """Разрыв или недопустимые координаты внутри контура."""
+
+
+def _sample(
+    evaluate: Callable[[Array], tuple[Array, Array]],
+    valid: Callable[[Array, Array], Array],
+    start: float,
+    stop: float,
+    step: float,
+    count: int,
+    budget: int,
+    body: bool = False,
+    bezier: bool = False,
+) -> tuple[Triple, bool, bool]:
+    """Делим только активные интервалы. Дочерние интервалы наследуют глубину.
+    Индексы концов в общем массиве позволяют повторно использовать середины.
     """
-    1. Отбрасывает лишнее (NaN/Inf и точки, не прошедшие keep_mask) ДО нарезки.
-    2. Разрывает полилинию при скачках > max_jump.
-    3. Разбивает оставшиеся валидные участки на элементы длиной не более `max_dl`.
-    Возвращает (x_mid, y_mid, dl, is_truncated) или (x_mid, y_mid, dl, p_mid, is_truncated).
-    """
-    n = len(x_raw)
-    has_param = p_raw is not None and len(p_raw) == n
-    empty = np.array([], dtype=float)
+    cfg: AppSettings = get_settings()
+    d, r = cfg.discretization, cfg.refinement
+    n: int = min(count, budget)
+    t: Array = np.empty(budget)
+    x: Array = np.empty(budget)
+    y: Array = np.empty(budget)
+    ok: Array = np.zeros(budget, dtype=bool)
+    t[:n] = np.linspace(start, stop, n)
 
-    if n == 0:
-        return (empty, empty, empty, empty, False) if has_param else (empty, empty, empty, False)
+    def fill(a: int, b: int) -> None:
+        with np.errstate(all="ignore"):
+            x[a:b], y[a:b] = evaluate(t[a:b])
+            ok[a:b] = valid(x[a:b], y[a:b])
 
-    valid = np.isfinite(x_raw) & np.isfinite(y_raw)
-    if has_param:
-        valid &= np.isfinite(p_raw)
-    if keep_mask is not None:
-        valid &= np.asarray(keep_mask, dtype=bool)
+    def distance(i: Array, j: Array) -> Array:
+        with np.errstate(all="ignore"):
+            return np.hypot(x[i] - x[j], y[i] - y[j])
 
-    if not np.any(valid):
-        return (empty, empty, empty, empty, False) if has_param else (empty, empty, empty, False)
+    fill(0, n)
+    if body and not ok[:n].all():
+        raise _BrokenContour("Контур содержит нечисловые координаты или выходит за границы")
+    missing: bool = not bool((np.isfinite(x[:n]) & np.isfinite(y[:n])).all())
+    left: Array = np.arange(n - 1)
+    right: Array = left + 1
+    lengths: Array = distance(left, right)
+    lengths = np.where(ok[left] & ok[right], lengths, 0.0)
+    estimate: float = float(lengths.sum())
+    if body and ok[:n].any():
+        # Не строим десятки тысяч вершин для сетки, которая гораздо грубее.
+        area_box: float = float(np.ptp(x[:n]) * np.ptp(y[:n]))
+        step = max(step, 0.25 * math.sqrt(area_box / d.max_body_cells))
 
-    jump_limit = (
-        float(max_jump)
-        if (max_jump is not None and math.isfinite(float(max_jump)) and float(max_jump) > 0.0)
-        else math.inf
-    )
+    # Пакеты отложенных участков просматриваем только при снижении рабочего шага.
+    active: list[tuple[Array, Array, int, Array]] = [(left, right, 0, np.zeros(n - 1, dtype=int))]
+    deferred: list[tuple[float, Array, Array, int, Array]] = []
+    finished: list[tuple[Array, Array]] = []
+    gaps: bool = missing
+    limited: bool = False
+    while active:
+        new: list[tuple[Array, Array, int, Array]] = []
+        h: float = step if body else max(step, estimate / d.max_curve_pieces)
+        for i, j, depth, streak in active:
+            mid: Array = t[i] * 0.5 + t[j] * 0.5
+            can: Array = (mid != t[i]) & (mid != t[j]) & (depth < r.max_refinement_depth)
+            ids: Array = np.flatnonzero(can)
+            if len(ids) > budget - n:
+                # Сначала исследуем возможные скачки.
+                ids = ids[np.argsort(-streak[ids], kind="stable")[: budget - n]]
+            skip: Array = np.ones(len(i), dtype=bool)
+            skip[ids] = False
+            if skip.any():
+                limited = True
+                suspect: Array = (streak >= 2) | (distance(i, j) > r.max_jump_meters)
+                reject: Array = skip & (~ok[i] | ~ok[j] | (suspect & (not bezier)))
+                gaps |= bool((reject & suspect).any())
+                keep: Array = skip & ~reject
+                finished.append((i[keep], j[keep]))
+            if not len(ids):
+                continue
+            i, j, streak = i[ids], j[ids], streak[ids]
+            k: Array = np.arange(n, n + len(i))
+            t[k] = mid[ids]
+            fill(n, n + len(i))
+            n += len(i)
+            if body and not ok[k].all():
+                raise _BrokenContour("Контур выходит за границы или содержит разрыв")
+            a, b = np.concatenate((i, k)), np.concatenate((k, j))
+            mask: Array = ok[a] & ok[b]
+            dl: Array = np.where(mask, distance(a, b), 0.0)
+            old: Array = np.where(ok[i] & ok[j], distance(i, j), 0.0)
+            half: Array = dl[: len(i)] + dl[len(i) :]
+            estimate += float((half - old).sum())
+            bend: Array = np.tile((half - old) > r.curvature_tolerance * half, 2)
+            # У скачка одно дочернее расстояние почти не убывает.
+            slow: Array = (dl > 0.88 * np.tile(half, 2)) & (dl > max(1e-12, min(step * 0.02, 1e-5)))
+            history: Array = (
+                np.where(slow, np.tile(streak, 2) + 1, 0) if not bezier else np.zeros(len(a), dtype=int)
+            )
+            edge: Array = ok[a] ^ ok[b]
+            outside: Array = ~ok[a] & ~ok[b]
+            gaps |= bool((~np.isfinite(x[k]) | ~np.isfinite(y[k])).any())
+            # Приближаемся к границе допустимой области с обеих сторон.
+            refine: Array = (~outside) & (
+                edge | bend | (dl > h) | (history > 0) | (dl > r.max_jump_meters)
+            )
+            hold: Array = mask & ~refine & (dl > step)
+            done: Array = mask & ~refine & ~hold
+            if done.any():
+                finished.append((a[done], b[done]))
+            if hold.any():
+                deferred.append((float(dl[hold].max()), a[hold], b[hold], depth + 1, dl[hold]))
+            if refine.any():
+                new.append((a[refine], b[refine], depth + 1, history[refine]))
+        h = step if body else max(step, estimate / d.max_curve_pieces)
+        pending: list[tuple[float, Array, Array, int, Array]] = []
+        for peak, a, b, level, dl in deferred:
+            if peak <= h:
+                pending.append((peak, a, b, level, dl))
+                continue
+            take: Array = dl > h
+            new.append((a[take], b[take], level, np.zeros(int(take.sum()), dtype=int)))
+            if (~take).any():
+                pending.append((float(dl[~take].max()), a[~take], b[~take], level, dl[~take]))
+        deferred = pending
+        active = new
+    finished.extend((a, b) for _, a, b, _, _ in deferred)
+    if not finished:
+        return (np.empty(0),) * 3, limited, True
+    a, b = (np.concatenate(seq) for seq in zip(*finished))
+    order: Array = np.argsort(t[a] if stop > start else -t[a])
+    a, b = a[order], b[order]
+    # Разделитель NaN не попадёт в итоговые координаты зарядов.
+    cuts: Array = np.flatnonzero(b[:-1] != a[1:]) + 1
+    idx: Array = np.r_[a, b[-1:]]
+    if len(cuts):
+        idx = np.insert(idx, cuts, b[cuts - 1])
 
-    padded = np.concatenate(([False], valid, [False]))
-    starts = np.flatnonzero(padded[1:] & ~padded[:-1])
-    ends = np.flatnonzero(~padded[1:] & padded[:-1])
+    def gather(v: Array) -> Array:
+        return np.insert(v[idx], cuts + 1 + np.arange(len(cuts)), np.nan) if len(cuts) else v[idx]
 
-    xs_out: list[np.ndarray] = []
-    ys_out: list[np.ndarray] = []
-    dls_out: list[np.ndarray] = []
-    ps_out: list[np.ndarray] = []
-    total_pieces = 0
-    is_truncated = False
+    return (gather(x), gather(y), gather(t)), limited, gaps or bool(len(cuts))
 
-    for s_idx, e_idx in zip(starts, ends):
-        if total_pieces >= _MAX_PIECES:
-            is_truncated = True
-            break
 
-        seg_x_full = x_raw[s_idx:e_idx]
-        seg_y_full = y_raw[s_idx:e_idx]
-        seg_p_full = p_raw[s_idx:e_idx] if has_param else None
-        if len(seg_x_full) < 2:
+def _line(
+    x: Array,
+    y: Array,
+    step: float,
+    p: Optional[Array] = None,
+    sampling: bool = False,
+    gaps: bool = False,
+) -> _Geometry:
+    """Сначала измеряем все ветви, затем выделяем каждой минимум один заряд."""
+    cap: int = get_settings().discretization.max_curve_pieces
+    valid: Array = np.isfinite(x) & np.isfinite(y)
+    bounds: Array = np.flatnonzero(np.diff(np.r_[False, valid, False])).reshape(-1, 2)
+    parts: list[tuple[Array, Array, Array, Optional[Array]]] = []
+    for start, end in bounds:
+        u, v = x[start:end], y[start:end]
+        dl: Array = np.hypot(np.diff(u), np.diff(v))
+        if not np.any(dl > 0):
             continue
-
-        # Дробим сегмент по разрывам первого рода (> jump_limit) ДО интерполяции
-        dx_step = np.abs(np.diff(seg_x_full))
-        dy_step = np.abs(np.diff(seg_y_full))
-        dl_step = np.hypot(dx_step, dy_step)
-        breaks = np.flatnonzero(
-            (~np.isfinite(dl_step))
-            | (dx_step > jump_limit)
-            | (dy_step > jump_limit)
-            | (dl_step > jump_limit)
-        ) + 1
-        sub_bounds = np.concatenate(([0], breaks, [len(seg_x_full)]))
-
-        for sub_start, sub_end in zip(sub_bounds[:-1], sub_bounds[1:]):
-            if total_pieces >= _MAX_PIECES:
-                is_truncated = True
-                break
-
-            seg_x = seg_x_full[sub_start:sub_end]
-            seg_y = seg_y_full[sub_start:sub_end]
-            if len(seg_x) < 2:
-                continue
-
-            seg_dl = np.hypot(np.diff(seg_x), np.diff(seg_y))
-            keep = np.isfinite(seg_dl) & (seg_dl > 0.0)
-            if not np.any(keep):
-                continue
-
-            pts_x = np.concatenate(([seg_x[0]], seg_x[1:][keep]))
-            pts_y = np.concatenate(([seg_y[0]], seg_y[1:][keep]))
-            cum_s = np.concatenate(([0.0], np.cumsum(seg_dl[keep])))
-            seg_len = float(cum_s[-1])
-            if not math.isfinite(seg_len) or seg_len <= 0.0:
-                continue
-
-            n_pieces = max(1, math.ceil(seg_len / max_dl))
-            if total_pieces + n_pieces > _MAX_PIECES:
-                n_pieces = max(1, _MAX_PIECES - total_pieces)
-                is_truncated = True
-            total_pieces += n_pieces
-
-            s_edges = np.linspace(0.0, seg_len, n_pieces + 1)
-            s_mid = 0.5 * (s_edges[:-1] + s_edges[1:])
-
-            x_edges = np.interp(s_edges, cum_s, pts_x)
-            y_edges = np.interp(s_edges, cum_s, pts_y)
-            dl = np.hypot(np.diff(x_edges), np.diff(y_edges))
-
-            x_mid = np.interp(s_mid, cum_s, pts_x)
-            y_mid = np.interp(s_mid, cum_s, pts_y)
-
-            pos = np.isfinite(x_mid) & np.isfinite(y_mid) & np.isfinite(dl) & (dl > 0.0)
-            if np.any(pos):
-                xs_out.append(x_mid[pos])
-                ys_out.append(y_mid[pos])
-                dls_out.append(dl[pos])
-                if has_param and seg_p_full is not None:
-                    seg_p = seg_p_full[sub_start:sub_end]
-                    pts_p = np.concatenate(([seg_p[0]], seg_p[1:][keep]))
-                    p_mid = np.interp(s_mid, cum_s, pts_p)
-                    ps_out.append(p_mid[pos])
-
-    if not dls_out:
-        return (
-            (empty, empty, empty, empty, is_truncated)
-            if has_param
-            else (empty, empty, empty, is_truncated)
+        take: Array = np.r_[True, dl > 0]
+        parts.append(
+            (
+                np.r_[0.0, np.cumsum(dl[dl > 0])],
+                u[take],
+                v[take],
+                None if p is None else p[start:end][take],
+            )
         )
-
-    if has_param:
-        return (
-            np.concatenate(xs_out),
-            np.concatenate(ys_out),
-            np.concatenate(dls_out),
-            np.concatenate(ps_out),
-            is_truncated,
-        )
-    return (
-        np.concatenate(xs_out),
-        np.concatenate(ys_out),
-        np.concatenate(dls_out),
-        is_truncated,
+    gaps |= not valid.all() or len(parts) > 1
+    if not parts:
+        return _empty("Нет участков положительной длины", bool(gaps), sampling)
+    if len(parts) > cap:
+        return _empty("Лимит меньше числа непрерывных участков", True, sampling, True)
+    lengths: Array = np.array([part[0][-1] for part in parts])
+    if not np.isfinite(lengths.sum()):
+        raise ValueError("Слишком большая длина кривой")
+    counts: Array = np.maximum(1, np.minimum(cap + 1, np.ceil(lengths / step - 1e-12))).astype(np.int64)
+    limited: bool = int(counts.sum()) > cap
+    if limited:
+        # Метод наибольших остатков с гарантией представления каждой ветви.
+        quota: Array = lengths / lengths.sum() * (cap - len(parts))
+        counts = 1 + np.floor(quota).astype(int)
+        extra: int = cap - int(counts.sum())
+        counts[np.argsort(-(quota - np.floor(quota)), kind="stable")[:extra]] += 1
+    xs: list[Array] = []
+    ys: list[Array] = []
+    ps: list[Array] = []
+    weights: list[Array] = []
+    for (s, u, v, param), count in zip(parts, counts):
+        edges: Array = np.linspace(0.0, s[-1], count + 1)
+        mid: Array = (edges[1:] + edges[:-1]) * 0.5
+        xs.append(np.interp(mid, s, u))
+        ys.append(np.interp(mid, s, v))
+        weights.append(np.diff(edges))
+        if param is not None:
+            ps.append(np.interp(mid, s, param))
+    w: Array = np.concatenate(weights)
+    return _Geometry(
+        np.concatenate(xs),
+        np.concatenate(ys),
+        w,
+        np.concatenate(ps) if ps else None,
+        tuple(map(int, np.cumsum(counts))),
+        float(w.max()),
+        bool(gaps),
+        limited,
+        sampling,
+        trace=(x, y, p),
     )
-
-
-class ChargeObject(ABC):
-    """
-    Базовый абстрактный класс для любого заряженного объекта.
-    Единый формат записи в `_elements_cache`:
-    (x_loc, y_loc, dq, geom_measure, total_q, is_truncated, is_valid)
-    """
-
-    def __init__(
-        self,
-        name: str,
-        x0: float = 0.0,
-        y0: float = 0.0,
-        is_fixed: bool = True,
-        default_max_dl: float = DEFAULT_MAX_DL,
-    ) -> None:
-        self.name: str = str(name)
-        self.x0: float = float(x0)
-        self.y0: float = float(y0)
-        self.is_fixed: bool = bool(is_fixed)
-        self.default_max_dl: float = _resolve_max_dl(default_max_dl)
-        self._elements_cache: OrderedDict[
-            tuple[Any, ...],
-            tuple[np.ndarray, np.ndarray, np.ndarray, float, float, bool, bool],
-        ] = OrderedDict()
-        self._max_cache_size: int = 3
-        self._last_geometry_sig: Optional[tuple[Any, ...]] = None
-        self._last_measure: float = 0.0
-        self._last_total_charge: float = 0.0
-        self.is_truncated: bool = False
-        self.is_valid: bool = True
-        self.recalc_count: int = 0
-        self.on_recalculate: Optional[Callable[["ChargeObject"], None]] = None
-
-    def _geometry_signature(self) -> tuple[Any, ...]:
-        """Сигнатура параметров, влияющих на локальную геометрию, плотность и разбиение."""
-        return (_resolve_max_dl(self.default_max_dl),)
-
-    def _sync_cache_with_state(self) -> None:
-        """Проверяет, изменились ли параметры объекта с прошлого обращения."""
-        sig = self._geometry_signature()
-        if sig != self._last_geometry_sig:
-            self._elements_cache.clear()
-            self._last_geometry_sig = sig
-
-    def _get_from_cache(
-        self,
-        key: tuple[Any, ...],
-    ) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        self._sync_cache_with_state()
-        entry = self._elements_cache.get(key)
-        if entry is not None:
-            self._elements_cache.move_to_end(key)
-            x_loc, y_loc, dq, measure, tot_q, truncated, valid = entry
-            self._last_measure = float(measure)
-            self._last_total_charge = float(tot_q)
-            self.is_truncated = bool(truncated)
-            self.is_valid = bool(valid)
-            return x_loc, y_loc, dq
-        return None
-
-    def _save_to_cache(
-        self,
-        key: tuple[Any, ...],
-        x_loc: np.ndarray,
-        y_loc: np.ndarray,
-        dq: np.ndarray,
-        measure: float = 0.0,
-        total_charge: Optional[float] = None,
-        is_truncated: bool = False,
-        is_valid: bool = True,
-    ) -> None:
-        tot_q = float(np.sum(dq)) if total_charge is None else float(total_charge)
-        m_val = float(measure)
-        trunc_flag = bool(is_truncated)
-        valid_flag = bool(is_valid)
-
-        self._last_measure = m_val
-        self._last_total_charge = tot_q
-        self.is_truncated = trunc_flag
-        self.is_valid = valid_flag
-
-        self._elements_cache[key] = (
-            x_loc,
-            y_loc,
-            dq,
-            m_val,
-            tot_q,
-            trunc_flag,
-            valid_flag,
-        )
-        self._elements_cache.move_to_end(key)
-        while len(self._elements_cache) > self._max_cache_size:
-            self._elements_cache.popitem(last=False)
-
-    def invalidate_cache(self) -> None:
-        """Сбрасывает кэш разбиения объекта и обновляет сигнатуру."""
-        self._elements_cache.clear()
-        self._last_geometry_sig = self._geometry_signature()
-
-    def clear_cache(self) -> None:
-        """Принудительно сбрасывает кэш разбиения объекта."""
-        self.invalidate_cache()
-
-    def _notify_recalculate(self) -> None:
-        self.recalc_count += 1
-        if callable(self.on_recalculate):
-            self.on_recalculate(self)
-
-    def _globalize(
-        self,
-        x_loc: np.ndarray,
-        y_loc: np.ndarray,
-        dq: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        if len(x_loc) == 0:
-            empty = np.array([], dtype=float)
-            return empty, empty, empty
-        return x_loc + float(self.x0), y_loc + float(self.y0), dq
-
-    @abstractmethod
-    def get_elements(
-        self,
-        max_dl: Optional[float] = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Возвращает (x_coords, y_coords, charges) — три одномерных массива NumPy."""
-        pass
-
-    @property
-    def total_charge(self) -> float:
-        """Суммарный заряд объекта (восстанавливается из кэша)."""
-        self._sync_cache_with_state()
-        if not self._elements_cache:
-            self.get_elements()
-        return float(self._last_total_charge)
-
-    @abstractmethod
-    def to_dict(self) -> dict:
-        """Превращает объект в словарь для сохранения проекта в JSON."""
-        pass
-
-
-class PointCharge(ChargeObject):
-    """Одиночный точечный заряд в точке (x0, y0)."""
-
-    def __init__(
-        self,
-        name: str,
-        x0: float,
-        y0: float,
-        q: float,
-        is_fixed: bool = True,
-        default_max_dl: float = DEFAULT_MAX_DL,
-    ) -> None:
-        super().__init__(name, x0, y0, is_fixed, default_max_dl=default_max_dl)
-        q_val = float(q)
-        self.q: float = q_val if math.isfinite(q_val) else 0.0
-        self._last_total_charge = self.q
-        self.invalidate_cache()
-
-    def get_elements(
-        self,
-        max_dl: Optional[float] = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        _ = _resolve_max_dl(max_dl, self.default_max_dl)
-        self._last_total_charge = float(self.q)
-        self.is_truncated = False
-        self.is_valid = True
-        x_arr = np.array([float(self.x0)], dtype=float)
-        y_arr = np.array([float(self.y0)], dtype=float)
-        q_arr = np.array([float(self.q)], dtype=float)
-        return x_arr, y_arr, q_arr
-
-    @property
-    def total_charge(self) -> float:
-        return float(self.q)
-
-    def to_dict(self) -> dict:
-        return {
-            "type": "PointCharge",
-            "name": self.name,
-            "x0": float(self.x0),
-            "y0": float(self.y0),
-            "q": float(self.q),
-            "is_fixed": bool(self.is_fixed),
-        }
-
-
-class FormulaCurveCharge(ChargeObject):
-    """
-    Заряженная кривая, заданная формулой ('parametric', 'explicit' или 'polar').
-    """
-
-    def __init__(
-        self,
-        name: str,
-        mode: str = "parametric",
-        expr1: str = "t",
-        expr2: str = "0",
-        rho_expr: str = "1e-9",
-        param_min: float = 0.0,
-        param_max: float = 1.0,
-        x_bounds: Optional[tuple[Optional[float], Optional[float]]] = (-25.0, 25.0),
-        y_bounds: Optional[tuple[Optional[float], Optional[float]]] = (-25.0, 25.0),
-        r_bounds: Optional[tuple[Optional[float], Optional[float]]] = (0.0, 25.0),
-        r_max: Optional[float] = 25.0,
-        x0: float = 0.0,
-        y0: float = 0.0,
-        default_max_dl: float = DEFAULT_MAX_DL,
-        total_charge: Optional[float] = None,
-        is_fixed: bool = True,
-    ) -> None:
-        super().__init__(name, x0, y0, is_fixed, default_max_dl=default_max_dl)
-        self.mode: str = str(mode)
-        self.expr1: str = str(expr1)
-        self.expr2: str = str(expr2)
-        self.rho_expr: str = str(rho_expr)
-        self.param_min: float = float(param_min)
-        self.param_max: float = float(param_max)
-
-        self.x_bounds = _normalize_bounds(x_bounds)
-        self.y_bounds = _normalize_bounds(y_bounds)
-        norm_r = _normalize_bounds(r_bounds)
-        if norm_r is None and r_max is not None:
-            norm_r = (None, float(r_max))
-        self.r_bounds = norm_r
-        self.total_charge_val: Optional[float] = None if total_charge is None else float(total_charge)
-        self.invalidate_cache()
-
-    def _geometry_signature(self) -> tuple[Any, ...]:
-        return (
-            _resolve_max_dl(self.default_max_dl),
-            str(self.mode),
-            str(self.expr1),
-            str(self.expr2),
-            str(self.rho_expr),
-            float(self.param_min),
-            float(self.param_max),
-            _normalize_bounds(self.x_bounds),
-            _normalize_bounds(self.y_bounds),
-            _normalize_bounds(self.r_bounds),
-            None if self.total_charge_val is None else float(self.total_charge_val),
-        )
-
-    @property
-    def length(self) -> float:
-        """Длина кривой по текущему/последнему разбиению (восстанавливается из кэша)."""
-        self._sync_cache_with_state()
-        if not self._elements_cache:
-            self.get_elements()
-        return float(self._last_measure)
-
-    @property
-    def r_max(self) -> Optional[float]:
-        rb = _normalize_bounds(self.r_bounds)
-        return None if rb is None else rb[1]
-
-    def _eval_xy_local(self, p_vals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        n = len(p_vals)
-        if self.mode == "parametric":
-            x_loc = eval_formula(self.expr1, n, var_names=("t",), t=p_vals)
-            y_loc = eval_formula(self.expr2, n, var_names=("t",), t=p_vals)
-            return x_loc, y_loc
-
-        if self.mode == "explicit":
-            x_loc = p_vals.astype(float, copy=True)
-            y_loc = eval_formula(self.expr1, n, var_names=("x", "t"), x=p_vals, t=p_vals)
-            return x_loc, y_loc
-
-        if self.mode == "polar":
-            r_vals = eval_formula(
-                self.expr1,
-                n,
-                var_names=("phi", "theta", "t"),
-                phi=p_vals,
-                theta=p_vals,
-                t=p_vals,
-            )
-            x_loc = r_vals * np.cos(p_vals)
-            y_loc = r_vals * np.sin(p_vals)
-            return x_loc, y_loc
-
-        raise ValueError(f"Неизвестный режим кривой: {self.mode}")
-
-    def _local_filter_mask(self, x_loc: np.ndarray, y_loc: np.ndarray) -> np.ndarray:
-        """Отсекает невалидные точки и выход за заданные границы x, y, r."""
-        mask = np.isfinite(x_loc) & np.isfinite(y_loc)
-
-        xb = _normalize_bounds(self.x_bounds)
-        if xb is not None:
-            if xb[0] is not None:
-                mask &= x_loc >= xb[0]
-            if xb[1] is not None:
-                mask &= x_loc <= xb[1]
-
-        yb = _normalize_bounds(self.y_bounds)
-        if yb is not None:
-            if yb[0] is not None:
-                mask &= y_loc >= yb[0]
-            if yb[1] is not None:
-                mask &= y_loc <= yb[1]
-
-        rb = _normalize_bounds(self.r_bounds)
-        if rb is not None:
-            r_loc = np.hypot(x_loc, y_loc)
-            if rb[0] is not None:
-                mask &= r_loc >= rb[0]
-            if rb[1] is not None:
-                mask &= r_loc <= rb[1]
-
-        return mask
-
-    def _compute_dq_local(
-        self,
-        x_loc: np.ndarray,
-        y_loc: np.ndarray,
-        dl: np.ndarray,
-        max_dl: Optional[float] = None,
-        p_mid: Optional[np.ndarray] = None,
-    ) -> tuple[np.ndarray, float]:
-        if len(dl) == 0:
-            return np.array([], dtype=float), 0.0
-
-        step = _resolve_max_dl(max_dl, self.default_max_dl)
-        dl_arr = np.asarray(dl, dtype=float)
-        pos_dl = dl_arr[np.isfinite(dl_arr) & (dl_arr > 0.0)]
-        typical_dl = float(np.median(pos_dl)) if len(pos_dl) > 0 else step
-        dl_limit = max(step * 2.0, typical_dl * 3.0)
-        valid_dl = np.isfinite(dl_arr) & (dl_arr > 0.0) & (dl_arr <= dl_limit)
-
-        safe_dl = np.where(valid_dl, dl_arr, 0.0)
-        total_len = float(np.sum(safe_dl))
-
-        if total_len <= 0.0:
-            return np.zeros_like(dl_arr, dtype=float), 0.0
-
-        if self.total_charge_val is not None:
-            dq = np.zeros_like(dl_arr, dtype=float)
-            dq[valid_dl] = float(self.total_charge_val) * (safe_dl[valid_dl] / total_len)
-            return dq, total_len
-
-        n = len(dl_arr)
-        s = np.cumsum(safe_dl) - 0.5 * safe_dl
-
-        if p_mid is not None and len(p_mid) == n:
-            param_vals = np.asarray(p_mid, dtype=float)
-        elif self.mode == "explicit":
-            param_vals = x_loc
-        elif self.mode == "polar":
-            param_vals = np.arctan2(y_loc, x_loc)
-        else:
-            param_vals = np.zeros(n, dtype=float)
-
-        variables: dict[str, np.ndarray] = {
-            "x": x_loc,
-            "y": y_loc,
-            "s": s,
-        }
-        if self.mode == "parametric":
-            variables["t"] = param_vals
-        elif self.mode == "explicit":
-            variables["t"] = param_vals
-        elif self.mode == "polar":
-            variables["phi"] = param_vals
-            variables["theta"] = param_vals
-            variables["t"] = param_vals
-            variables["r"] = np.hypot(x_loc, y_loc)
-
-        rho = eval_formula(
-            self.rho_expr,
-            n,
-            var_names=tuple(variables.keys()),
-            **variables,
-        )
-        rho_safe: np.ndarray = np.where(np.isfinite(rho), rho, 0.0)
-        dq = np.where(valid_dl, rho_safe * safe_dl, 0.0)
-        return dq, total_len
-
-    def get_elements(
-        self,
-        max_dl: Optional[float] = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        self._sync_cache_with_state()
-        step = _resolve_max_dl(max_dl, self.default_max_dl)
-
-        p_min = float(self.param_min)
-        p_max = float(self.param_max)
-        xb = _normalize_bounds(self.x_bounds)
-        yb = _normalize_bounds(self.y_bounds)
-        rb = _normalize_bounds(self.r_bounds)
-        tot_q = None if self.total_charge_val is None else float(self.total_charge_val)
-
-        cache_key = (
-            str(self.mode),
-            str(self.expr1),
-            str(self.expr2),
-            str(self.rho_expr),
-            p_min,
-            p_max,
-            xb,
-            yb,
-            rb,
-            tot_q,
-            step,
-        )
-        cached = self._get_from_cache(cache_key)
-        if cached is not None:
-            x_loc, y_loc, dq = cached
-            return self._globalize(x_loc, y_loc, dq)
-
-        self._notify_recalculate()
-        if p_min == p_max or not (math.isfinite(p_min) and math.isfinite(p_max)):
-            empty = np.array([], dtype=float)
-            self._save_to_cache(cache_key, empty, empty, empty, 0.0, 0.0, False, True)
-            return empty, empty, empty
-
-        p_rough: np.ndarray = p_min + (p_max - p_min) * _T_ROUGH_FORMULA
-        x_r, y_r = self._eval_xy_local(p_rough)
-        mask_r: np.ndarray = self._local_filter_mask(x_r, y_r)
-
-        xr_clean: np.ndarray = np.where(mask_r, x_r, np.nan)
-        yr_clean: np.ndarray = np.where(mask_r, y_r, np.nan)
-        has_valid_points: bool = bool(np.any(np.isfinite(xr_clean) & np.isfinite(yr_clean)))
-
-        if len(xr_clean) >= 2:
-            dx_r: np.ndarray = np.abs(np.diff(xr_clean))
-            dy_r: np.ndarray = np.abs(np.diff(yr_clean))
-            dl_r: np.ndarray = np.hypot(np.diff(xr_clean), np.diff(yr_clean))
-
-            is_jump: np.ndarray = (
-                (~np.isfinite(dl_r))
-                | (dx_r > _MAX_JUMP_METERS)
-                | (dy_r > _MAX_JUMP_METERS)
-                | (dl_r > _MAX_JUMP_METERS)
-            )
-            normal_dl: np.ndarray = dl_r[~is_jump]
-
-            if len(normal_dl) > 0:
-                approx_len = float(np.sum(normal_dl))
-                max_step_r = float(np.max(normal_dl))
-            elif has_valid_points:
-                approx_len = step
-                max_step_r = step
-            else:
-                approx_len = 0.0
-                max_step_r = 0.0
-        else:
-            approx_len = step if has_valid_points else 0.0
-            max_step_r = step if has_valid_points else 0.0
-
-        if approx_len == 0.0 and max_step_r == 0.0:
-            empty = np.array([], dtype=float)
-            self._save_to_cache(cache_key, empty, empty, empty, 0.0, 0.0, False, True)
-            return empty, empty, empty
-
-        n_by_len: int = math.ceil(approx_len / step) if approx_len > 0.0 else 1
-        n_by_max: int = (
-            math.ceil((len(_T_ROUGH_FORMULA) - 1) * max_step_r / step)
-            if max_step_r > 0.0
-            else 1
-        )
-
-        raw_samples: int = max(16, n_by_len, n_by_max)
-        truncated_by_grid: bool = raw_samples > _MAX_PIECES
-        n_samples: int = min(_MAX_PIECES, raw_samples)
-
-        p_dense = np.linspace(p_min, p_max, n_samples + 1)
-        x_dense, y_dense = self._eval_xy_local(p_dense)
-
-        keep_mask = self._local_filter_mask(x_dense, y_dense)
-        dense_jump_limit: float = min(_MAX_JUMP_METERS, max(step * 4.0, 1.0))
-
-        x_loc, y_loc, dl, p_mid, truncated_by_trim = _trim_and_resample_polyline(
-            x_dense,
-            y_dense,
-            max_dl=step,
-            keep_mask=keep_mask,
-            p_raw=p_dense,
-            max_jump=dense_jump_limit,
-        )
-        dq, total_len = self._compute_dq_local(x_loc, y_loc, dl, max_dl=step, p_mid=p_mid)
-        is_truncated = bool(truncated_by_grid or truncated_by_trim)
-
-        self._save_to_cache(cache_key, x_loc, y_loc, dq, total_len, None, is_truncated, True)
-        return self._globalize(x_loc, y_loc, dq)
-
-    def to_dict(self) -> dict:
-        return {
-            "type": "FormulaCurveCharge",
-            "name": self.name,
-            "mode": str(self.mode),
-            "expr1": str(self.expr1),
-            "expr2": str(self.expr2),
-            "rho_expr": str(self.rho_expr),
-            "param_min": float(self.param_min),
-            "param_max": float(self.param_max),
-            "x_bounds": _normalize_bounds(self.x_bounds),
-            "y_bounds": _normalize_bounds(self.y_bounds),
-            "r_bounds": _normalize_bounds(self.r_bounds),
-            "r_max": self.r_max,
-            "x0": float(self.x0),
-            "y0": float(self.y0),
-            "default_max_dl": float(self.default_max_dl),
-            "total_charge": None if self.total_charge_val is None else float(self.total_charge_val),
-            "is_fixed": bool(self.is_fixed),
-        }
-
-
-class BezierCharge(ChargeObject):
-    """
-    Составная кубическая кривая Безье по узлам с ручками:
-    каждый узел — {"pos": (x, y), "handle_in": (dx, dy), "handle_out": (dx, dy)}
-    в локальных координатах относительно (x0, y0).
-    """
-
-    def __init__(
-        self,
-        name: str,
-        nodes: list[dict[str, Any]],
-        rho_expr: str = "1e-9",
-        x0: float = 0.0,
-        y0: float = 0.0,
-        default_max_dl: float = DEFAULT_MAX_DL,
-        total_charge: Optional[float] = None,
-        is_fixed: bool = True,
-    ) -> None:
-        super().__init__(name, x0, y0, is_fixed, default_max_dl=default_max_dl)
-        self.nodes: list[dict[str, Any]] = nodes
-        self.rho_expr: str = str(rho_expr)
-        self.total_charge_val: Optional[float] = None if total_charge is None else float(total_charge)
-        self._seg_cache: dict[int, tuple[tuple[Any, ...], np.ndarray, np.ndarray]] = {}
-        self.invalidate_cache()
-
-    @staticmethod
-    def _node_tuple(node: dict[str, Any]) -> tuple[float, float, float, float, float, float]:
-        pos = node["pos"]
-        h_in = node["handle_in"]
-        h_out = node["handle_out"]
-        return (
-            float(pos[0]),
-            float(pos[1]),
-            float(h_in[0]),
-            float(h_in[1]),
-            float(h_out[0]),
-            float(h_out[1]),
-        )
-
-    def _nodes_signature(self) -> tuple[tuple[float, float, float, float, float, float], ...]:
-        return tuple(self._node_tuple(n) for n in self.nodes)
-
-    def _geometry_signature(self) -> tuple[Any, ...]:
-        return (
-            _resolve_max_dl(self.default_max_dl),
-            str(self.rho_expr),
-            None if self.total_charge_val is None else float(self.total_charge_val),
-        )
-
-    @property
-    def length(self) -> float:
-        """Длина кривой Безье (восстанавливается из кэша)."""
-        self._sync_cache_with_state()
-        if not self._elements_cache:
-            self.get_elements()
-        return float(self._last_measure)
-
-    def invalidate_cache(self) -> None:
-        self._seg_cache.clear()
-        super().invalidate_cache()
-
-    @staticmethod
-    def _eval_cubic_local(
-        t: np.ndarray,
-        p0: tuple[float, float],
-        p1: tuple[float, float],
-        p2: tuple[float, float],
-        p3: tuple[float, float],
-    ) -> tuple[np.ndarray, np.ndarray]:
-        u = 1.0 - t
-        u2 = u * u
-        t2 = t * t
-        w0 = u2 * u
-        w1 = 3.0 * u2 * t
-        w2 = 3.0 * u * t2
-        w3 = t2 * t
-        x = w0 * p0[0] + w1 * p1[0] + w2 * p2[0] + w3 * p3[0]
-        y = w0 * p0[1] + w1 * p1[1] + w2 * p2[1] + w3 * p3[1]
-        return x, y
-
-    def _get_segment_polyline_local(self, seg_idx: int, step: float) -> tuple[np.ndarray, np.ndarray]:
-        n0 = self.nodes[seg_idx]
-        n1 = self.nodes[seg_idx + 1]
-
-        p0 = (float(n0["pos"][0]), float(n0["pos"][1]))
-        h_out = (float(n0["handle_out"][0]), float(n0["handle_out"][1]))
-        p3 = (float(n1["pos"][0]), float(n1["pos"][1]))
-        h_in = (float(n1["handle_in"][0]), float(n1["handle_in"][1]))
-
-        seg_key = (p0, h_out, p3, h_in, step)
-        cached = self._seg_cache.get(seg_idx)
-        if cached is not None and cached[0] == seg_key:
-            return cached[1], cached[2]
-
-        p1 = (p0[0] + h_out[0], p0[1] + h_out[1])
-        p2 = (p3[0] + h_in[0], p3[1] + h_in[1])
-
-        xr, yr = self._eval_cubic_local(_T_ROUGH_BEZIER, p0, p1, p2, p3)
-        rough_dl = np.hypot(np.diff(xr), np.diff(yr))
-        approx_len = float(np.sum(rough_dl))
-        max_rough_step = float(np.max(rough_dl))
-
-        if not math.isfinite(approx_len) or approx_len <= 0.0:
-            empty = np.array([], dtype=float)
-            self._seg_cache[seg_idx] = (seg_key, empty, empty)
-            return empty, empty
-
-        n_by_len = math.ceil(approx_len / step)
-        n_by_max = math.ceil((len(_T_ROUGH_BEZIER) - 1) * max_rough_step / step) if max_rough_step > 0.0 else 1
-        n_samples = min(_MAX_PIECES, max(8, n_by_len * 2, n_by_max * 2))
-
-        t_grid = np.linspace(0.0, 1.0, n_samples + 1)
-        x_seg, y_seg = self._eval_cubic_local(t_grid, p0, p1, p2, p3)
-
-        self._seg_cache[seg_idx] = (seg_key, x_seg, y_seg)
-        return x_seg, y_seg
-
-    def _build_full_local_polyline(self, step: float) -> tuple[np.ndarray, np.ndarray]:
-        num_segments = len(self.nodes) - 1
-        if num_segments <= 0:
-            self._seg_cache.clear()
-            empty = np.array([], dtype=float)
-            return empty, empty
-
-        for key in list(self._seg_cache.keys()):
-            if key >= num_segments:
-                del self._seg_cache[key]
-
-        xs: list[np.ndarray] = []
-        ys: list[np.ndarray] = []
-        for idx in range(num_segments):
-            sx, sy = self._get_segment_polyline_local(idx, step)
-            if len(sx) > 0:
-                if xs:
-                    xs.append(sx[1:])
-                    ys.append(sy[1:])
-                else:
-                    xs.append(sx)
-                    ys.append(sy)
-
-        if not xs:
-            empty = np.array([], dtype=float)
-            return empty, empty
-
-        return np.concatenate(xs), np.concatenate(ys)
-
-    def get_elements(
-        self,
-        max_dl: Optional[float] = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        self._sync_cache_with_state()
-        step = _resolve_max_dl(max_dl, self.default_max_dl)
-
-        nodes_sig = self._nodes_signature()
-        tot_q = None if self.total_charge_val is None else float(self.total_charge_val)
-        cache_key = (nodes_sig, str(self.rho_expr), tot_q, step)
-        cached = self._get_from_cache(cache_key)
-        if cached is not None:
-            x_loc, y_loc, dq = cached
-            return self._globalize(x_loc, y_loc, dq)
-
-        self._notify_recalculate()
-        x_poly, y_poly = self._build_full_local_polyline(step)
-        x_loc, y_loc, dl, is_truncated = _trim_and_resample_polyline(
-            x_poly,
-            y_poly,
-            max_dl=step,
-        )
-
-        if len(dl) == 0:
-            empty = np.array([], dtype=float)
-            self._save_to_cache(cache_key, empty, empty, empty, 0.0, 0.0, is_truncated, True)
-            return empty, empty, empty
-
-        tot_len = float(np.sum(dl))
-        if tot_q is not None:
-            dq = np.zeros_like(dl) if tot_len <= 0.0 else tot_q * (dl / tot_len)
-        else:
-            s = np.cumsum(dl) - 0.5 * dl
-            rho = eval_formula(self.rho_expr, len(dl), var_names=("x", "y", "s"), x=x_loc, y=y_loc, s=s)
-            rho_safe = np.where(np.isfinite(rho), rho, 0.0)
-            dq = rho_safe * dl
-
-        self._save_to_cache(cache_key, x_loc, y_loc, dq, tot_len, None, is_truncated, True)
-        return self._globalize(x_loc, y_loc, dq)
-
-    def to_dict(self) -> dict:
-        clean_nodes = [
-            {
-                "pos": [float(n["pos"][0]), float(n["pos"][1])],
-                "handle_in": [float(n["handle_in"][0]), float(n["handle_in"][1])],
-                "handle_out": [float(n["handle_out"][0]), float(n["handle_out"][1])],
-            }
-            for n in self.nodes
-        ]
-        return {
-            "type": "BezierCharge",
-            "name": self.name,
-            "nodes": clean_nodes,
-            "rho_expr": str(self.rho_expr),
-            "total_charge": None if self.total_charge_val is None else float(self.total_charge_val),
-            "x0": float(self.x0),
-            "y0": float(self.y0),
-            "default_max_dl": float(self.default_max_dl),
-            "is_fixed": bool(self.is_fixed),
-        }
-
-
-class FreehandCharge(ChargeObject):
-    """
-    Линия, нарисованная от руки (в локальных координатах относительно x0, y0).
-    """
-
-    def __init__(
-        self,
-        name: str,
-        points: list[tuple[float, float]] | np.ndarray,
-        total_charge: Optional[float] = None,
-        rho_expr: str = "1e-9",
-        x0: float = 0.0,
-        y0: float = 0.0,
-        default_max_dl: float = DEFAULT_MAX_DL,
-        is_fixed: bool = True,
-    ) -> None:
-        super().__init__(name, x0, y0, is_fixed, default_max_dl=default_max_dl)
-        self.points: np.ndarray = np.asarray(points, dtype=float)
-        self.total_charge_val: Optional[float] = None if total_charge is None else float(total_charge)
-        self.rho_expr: str = str(rho_expr)
-        self.invalidate_cache()
-
-    def _points_signature(self) -> tuple[tuple[int, ...], bytes]:
-        pts = np.asarray(self.points, dtype=float)
-        if pts.ndim != 2:
-            return (pts.ndim, pts.shape), b""
-        contiguous = np.ascontiguousarray(pts)
-        return contiguous.shape, contiguous.tobytes()
-
-    def _geometry_signature(self) -> tuple[Any, ...]:
-        return (
-            _resolve_max_dl(self.default_max_dl),
-            self._points_signature(),
-            None if self.total_charge_val is None else float(self.total_charge_val),
-            str(self.rho_expr),
-        )
-
-    @property
-    def length(self) -> float:
-        """Длина нарисованной линии (восстанавливается из кэша)."""
-        self._sync_cache_with_state()
-        if not self._elements_cache:
-            self.get_elements()
-        return float(self._last_measure)
-
-    def get_elements(
-        self,
-        max_dl: Optional[float] = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        self._sync_cache_with_state()
-        step = _resolve_max_dl(max_dl, self.default_max_dl)
-        pts = np.asarray(self.points, dtype=float)
-
-        if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
-            empty = np.array([], dtype=float)
-            self._last_measure = 0.0
-            self._last_total_charge = 0.0
-            self.is_truncated = False
-            self.is_valid = True
-            return empty, empty, empty
-
-        pts_shape, pts_bytes = self._points_signature()
-        tot_q = None if self.total_charge_val is None else float(self.total_charge_val)
-        cache_key = (pts_shape, pts_bytes, tot_q, str(self.rho_expr), step)
-        cached = self._get_from_cache(cache_key)
-        if cached is not None:
-            x_loc, y_loc, dq = cached
-            return self._globalize(x_loc, y_loc, dq)
-
-        self._notify_recalculate()
-        x_loc, y_loc, dl, is_truncated = _trim_and_resample_polyline(
-            pts[:, 0],
-            pts[:, 1],
-            max_dl=step,
-        )
-
-        if len(dl) == 0:
-            empty = np.array([], dtype=float)
-            self._save_to_cache(cache_key, empty, empty, empty, 0.0, 0.0, is_truncated, True)
-            return empty, empty, empty
-
-        tot_len = float(np.sum(dl))
-        if tot_q is not None:
-            dq = np.zeros_like(dl) if tot_len <= 0.0 else tot_q * (dl / tot_len)
-        else:
-            s = np.cumsum(dl) - 0.5 * dl
-            rho = eval_formula(self.rho_expr, len(dl), var_names=("x", "y", "s"), x=x_loc, y=y_loc, s=s)
-            rho_safe = np.where(np.isfinite(rho), rho, 0.0)
-            dq = rho_safe * dl
-
-        self._save_to_cache(cache_key, x_loc, y_loc, dq, tot_len, None, is_truncated, True)
-        return self._globalize(x_loc, y_loc, dq)
-
-    def to_dict(self) -> dict:
-        pts_arr = np.asarray(self.points, dtype=float)
-        pts_list = pts_arr.tolist() if pts_arr.ndim == 2 else []
-        return {
-            "type": "FreehandCharge",
-            "name": self.name,
-            "points": pts_list,
-            "total_charge": None if self.total_charge_val is None else float(self.total_charge_val),
-            "rho_expr": str(self.rho_expr),
-            "x0": float(self.x0),
-            "y0": float(self.y0),
-            "default_max_dl": float(self.default_max_dl),
-            "is_fixed": bool(self.is_fixed),
-        }
-
-
-# =====================================================================
-# 2D ЗАРЯЖЕННЫЕ ТЕЛА (ФИГУРЫ) — ОБЩИЙ БАЗОВЫЙ КЛАСС И 3 НАСЛЕДНИКА
-# =====================================================================
 
 
 @njit(cache=True)
@@ -1142,12 +484,373 @@ def _points_in_polygon(
     return inside
 
 
+@njit(cache=True)
+def _classify(xs: Array, ys: Array, hx: float, hy: float, px: Array, py: Array) -> Array:
+    """0 — снаружи, 1 — внутри, 2 — ребро пересекает внутренность ячейки.
+    Для каждой горизонтальной полосы проверяем только подходящие рёбра.
+    """
+    out = np.zeros(len(xs), dtype=np.int8)
+    if not len(xs):
+        return out
+    # Ограничиваем число полос для очень вытянутых сеток.
+    bins = min(256, max(1, int(math.sqrt(len(xs)))))
+    low = ys.min()
+    scale = (ys.max() - low + 2 * hy) / bins
+    head = np.full(bins, -1, dtype=np.int64)
+    link = np.empty(len(xs), dtype=np.int64)
+    ymin = np.full(bins, math.inf)
+    ymax = np.full(bins, -math.inf)
+    for k in range(len(xs)):
+        band = min(bins - 1, int((ys[k] - low) / scale))
+        link[k] = head[band]
+        head[band] = k
+        ymin[band] = min(ymin[band], ys[k] - hy)
+        ymax[band] = max(ymax[band], ys[k] + hy)
+    edges = np.empty(len(px) - 1, dtype=np.int64)
+    for band in range(bins):
+        k = head[band]
+        if k < 0:
+            continue
+        count = 0
+        for j in range(len(px) - 1):
+            if max(py[j], py[j + 1]) >= ymin[band] and min(py[j], py[j + 1]) <= ymax[band]:
+                edges[count] = j
+                count += 1
+        while k >= 0:
+            x, y = xs[k], ys[k]
+            inside = False
+            for index in range(count):
+                j = edges[index]
+                ax, ay = px[j] - x, py[j] - y
+                bx, by = px[j + 1] - x, py[j + 1] - y
+                if (ay > 0) != (by > 0) and ax - ay * (bx - ax) / (by - ay) > 0:
+                    inside = not inside
+                if min(ay, by) >= hy or max(ay, by) <= -hy or min(ax, bx) >= hx or max(ax, bx) <= -hx:
+                    continue
+                # Проверка разделяющей оси по нормали к отрезку.
+                if abs(ax * by - ay * bx) < hx * abs(by - ay) + hy * abs(bx - ax):
+                    out[k] = 2
+                    break
+            if out[k] == 0 and inside:
+                out[k] = 1
+            k = link[k]
+    return out
+
+
+def _mesh(px: Array, py: Array, step: float, sampling: bool) -> _Geometry:
+    """Итеративное дерево квадрантов. Уровень принимаем целиком для сохранения симметрии."""
+    cfg: AppSettings = get_settings()
+    r: RefinementSettings = cfg.refinement
+    cap: int = cfg.discretization.max_body_cells
+    if len(px) < 3 or not (np.isfinite(px).all() and np.isfinite(py).all()):
+        return _empty("Некорректный контур", True, sampling)
+    if math.hypot(px[0] - px[-1], py[0] - py[-1]) > r.closure_tolerance:
+        return _empty("Контур не замкнут", True, sampling)
+    px, py = np.r_[px, px[0]], np.r_[py, py[0]]
+    width, height = float(np.ptp(px)), float(np.ptp(py))
+    if min(width, height) <= 0.0 or not math.isfinite(width * height) or width * height == 0.0:
+        return _empty("Вырожденная фигура", sampling=sampling)
+    # Подбираем начальную сетку так, чтобы к последнему полному уровню
+    # получить близкое к требуемому число ячеек и оставить резерв для границы.
+    # Проверяем коллинеарность, не используя знаковую площадь:
+    # у самопересекающейся восьмёрки она тоже может быть нулевой.
+    u, v = (px - px[0]) / width, (py - py[0]) / height
+    pivot: int = int(np.argmax(np.abs(u)))
+    if np.max(np.abs(u[pivot] * v - v[pivot] * u)) <= 32 * np.finfo(float).eps:
+        return _empty("Все точки контура лежат на одной прямой", sampling=sampling)
+    target: float = max(step, math.sqrt(width * height / cap))
+    cols: int = max(1, min(cap, math.ceil(width / target)))
+    rows: int = max(1, min(cap // cols, math.ceil(height / target)))
+    levels: int = max(0, int(math.log2(max(1, min(cols, rows) / 5))))
+    divisor: int = 2**levels
+    nx, ny = math.ceil(cols / divisor), math.ceil(rows / divisor)
+    if nx * ny * divisor**2 > cap:
+        nx, ny = max(1, cols // divisor), max(1, rows // divisor)
+    hx, hy = width / (2 * nx), height / (2 * ny)
+    x, y = np.meshgrid(px.min() + (2 * np.arange(nx) + 1) * hx, py.min() + (2 * np.arange(ny) + 1) * hy)
+    x, y = x.ravel(), y.ravel()
+    kind: Array = _classify(x, y, hx, hy, px, py)
+    saved: list[Triple] = []
+    used: int = 0
+    effective: float = 0.0
+    limited: bool = False
+
+    def save(u: Array, v: Array, dx: float, dy: float) -> None:
+        nonlocal used, effective
+        if len(u):
+            saved.append((u, v, np.full(len(u), 4 * dx * dy)))
+            used += len(u)
+            effective = max(effective, 2 * max(dx, dy))
+
+    for depth in range(r.max_body_refinement_depth + 1):
+        coarse: bool = 2 * max(hx, hy) > step * (1 + 1e-12)
+        boundary: bool = 2 * max(hx, hy) > step / (2**r.boundary_extra_depth)
+        refine: Array = ((kind == 1) & coarse) | ((kind == 2) & boundary)
+        if not refine.any() or depth == r.max_body_refinement_depth:
+            limited |= bool(refine.any())
+            break
+        u, v = x[refine], y[refine]
+        xx: Array = (u[:, None] + hx * np.array([-0.5, 0.5, -0.5, 0.5])).ravel()
+        yy: Array = (v[:, None] + hy * np.array([-0.5, -0.5, 0.5, 0.5])).ravel()
+        children: Array = _classify(xx, yy, hx / 2, hy / 2, px, py)
+        keep: Array = (kind == 1) & ~refine
+        occupied: Array = children != 0
+        if used + int(keep.sum()) + int(occupied.sum()) > cap:
+            limited = True
+            # Если весь уровень не помещается, углубляем только границу.
+            border: Array = kind[refine] == 2
+            if not border.any():
+                break
+            pick: Array = np.repeat(border, 4)
+            keep = kind == 1
+            occupied = (children != 0) & pick
+            if used + int(keep.sum()) + int(occupied.sum()) > cap:
+                break
+        save(x[keep], y[keep], hx, hy)
+        x, y, kind = xx[occupied], yy[occupied], children[occupied]
+        hx, hy = hx / 2, hy / 2
+    inside: Array = kind == 1
+    edge: Array = kind == 2
+    if edge.any():
+        inside[edge] = _points_in_polygon(x[edge], y[edge], px, py)
+    save(x[inside], y[inside], hx, hy)
+    if not saved:
+        return _empty(
+            "Нулевая площадь или недостаточно ячеек внутри контура", sampling=sampling, limited=limited
+        )
+    xs, ys, w = (np.concatenate(seq) for seq in zip(*saved))
+    return _Geometry(
+        xs, ys, w, effective=effective, limited=limited, sampling=sampling, trace=(px, py, None)
+    )
+
+
+class ChargeObject(ABC):
+    """Общий интерфейс. Ключ LRU — шаг, у каждого разбиения свой кэш зарядов."""
+
+    def __init__(
+        self,
+        name: str,
+        x0: float = 0.0,
+        y0: float = 0.0,
+        is_fixed: bool = True,
+        default_max_dl: Optional[float] = None,
+    ) -> None:
+        self.name: str = str(name)
+        self.x0: float = float(x0)
+        self.y0: float = float(y0)
+        self.is_fixed: bool = bool(is_fixed)
+        self._default: Optional[float] = default_max_dl
+        self._last_step: Optional[float] = None
+        self._elements_cache: OrderedDict[float, _Entry] = OrderedDict()
+        self._last_geometry_sig: Optional[tuple[Any, ...]] = None
+        self.recalc_count: int = 0
+        self.geometry_recalc_count: int = 0
+        self.on_recalculate: Optional[Callable[["ChargeObject"], None]] = None
+
+    @property
+    def default_max_dl(self) -> float:
+        return _resolve_max_dl(self._default)
+
+    @default_max_dl.setter
+    def default_max_dl(self, value: float) -> None:
+        self._default = _resolve_max_dl(value)
+        self._last_step = None
+
+    def invalidate_cache(self) -> None:
+        self._elements_cache.clear()
+        self._last_geometry_sig = None
+        self._last_step = None
+        if hasattr(self, "_seg_cache"):
+            self._seg_cache.clear()
+
+    def clear_cache(self) -> None:
+        self.invalidate_cache()
+
+    @abstractmethod
+    def _geometry_signature(self) -> tuple[Any, ...]:
+        pass
+
+    @abstractmethod
+    def _build(self, step: float) -> _Geometry:
+        pass
+
+    def _density(self, g: _Geometry, expr: str) -> Array:
+        s: Array = np.cumsum(g.weights) - 0.5 * g.weights
+        return eval_formula(expr, len(s), ("x", "y", "s"), x=g.x, y=g.y, s=s)
+
+    def _entry(self) -> _Entry:
+        cfg: AppSettings = get_settings()
+        step: float = _resolve_max_dl(self._last_step, self.default_max_dl)
+        try:
+            sig: tuple[Any, ...] = self._geometry_signature()
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            return _Entry(_empty(f"Некорректная геометрия: {exc}"))
+        if self._last_geometry_sig != sig:
+            self._elements_cache.clear()
+            self._last_geometry_sig = sig
+        e: Optional[_Entry] = self._elements_cache.get(step)
+        if e is None:
+            self.geometry_recalc_count += 1
+            try:
+                g: _Geometry = self._build(step)
+                if not g.error and (
+                    not np.isfinite(g.x).all()
+                    or not np.isfinite(g.y).all()
+                    or not math.isfinite(g.measure)
+                    or g.measure <= 0
+                ):
+                    g = _empty("Некорректные координаты, длина или площадь")
+            except Exception as exc:
+                g = _empty(f"Ошибка геометрии: {exc}", gaps=isinstance(exc, _BrokenContour))
+            e = _Entry(g)
+            self._elements_cache[step] = e
+        self._elements_cache.move_to_end(step)
+        while len(self._elements_cache) > cfg.performance.object_cache_size:
+            self._elements_cache.popitem(last=False)
+        q: Optional[float] = getattr(self, "total_charge_val", getattr(self, "q", None))
+        expr: str = str(getattr(self, "sigma_expr", getattr(self, "rho_expr", "")))
+        signature: tuple[Any, ...] = (q, expr if q is None else None)
+        if e.signature != signature:
+            g = e.geometry
+            e.signature = signature
+            e.poles = []
+            e.bad_density = False
+            e.error = g.error
+            e.dq = np.empty(0)
+            e.total = 0.0
+            if not g.error:
+                try:
+                    if q is not None:
+                        if not math.isfinite(q):
+                            raise ValueError("Заряд должен быть конечным")
+                        e.dq = float(q) * (g.weights / g.measure)
+                    else:
+                        with np.errstate(all="ignore"):
+                            e.poles = _poles(self, g, expr)
+                            if e.poles:
+                                raise ValueError("Возможный полюс плотности. Объект исключён из поля.")
+                            charges: Array = self._density(g, expr) * g.weights
+                        finite: Array = np.isfinite(charges)
+                        e.bad_density = not bool(finite.all())
+                        if e.bad_density:
+                            e.poles = list(zip(g.x[~finite][:8], g.y[~finite][:8]))
+                            raise ValueError("Неопределённая плотность. Объект исключён из поля.")
+                        e.dq = charges
+                    e.total = float(np.sum(e.dq))
+                    if not math.isfinite(e.total):
+                        raise ValueError("Переполнение при суммировании")
+                except Exception as exc:
+                    e.error = f"Ошибка распределения заряда: {exc}"
+                    e.bad_density = True
+                    e.dq = np.empty(0)
+                    e.total = 0.0
+            self.recalc_count += 1
+            if callable(self.on_recalculate):
+                self.on_recalculate(self)
+        return e
+
+    def get_elements(self, max_dl: Optional[float] = None) -> Triple:
+        """Мировые координаты и заряды. Возвращаемые массивы независимы от кэша."""
+        self._last_step = None if max_dl is None else _resolve_max_dl(max_dl, self.default_max_dl)
+        e: _Entry = self._entry()
+        if e.error or not (math.isfinite(self.x0) and math.isfinite(self.y0)):
+            return np.empty(0), np.empty(0), np.empty(0)
+        return e.geometry.x + self.x0, e.geometry.y + self.y0, e.dq.copy()
+
+    @property
+    def error_message(self) -> Optional[str]:
+        if not (math.isfinite(self.x0) and math.isfinite(self.y0)):
+            return "Некорректные координаты центра"
+        return self._entry().error
+
+    @property
+    def is_valid(self) -> bool:
+        return self.error_message is None
+
+    @property
+    def requested_max_dl(self) -> float:
+        return _resolve_max_dl(self._last_step, self.default_max_dl)
+
+    @property
+    def is_truncated(self) -> bool:
+        g: _Geometry = self._entry().geometry
+        return g.sampling or g.limited
+
+    @property
+    def element_count(self) -> int:
+        e: _Entry = self._entry()
+        return (
+            0 if e.error or not (math.isfinite(self.x0) and math.isfinite(self.y0)) else len(e.geometry.x)
+        )
+
+    @property
+    def total_charge(self) -> float:
+        return self._entry().total if math.isfinite(self.x0) and math.isfinite(self.y0) else 0.0
+
+    @property
+    def segment_count(self) -> int:
+        return len(self._entry().geometry.ends)
+
+    @property
+    def segment_ends(self) -> tuple[int, ...]:
+        """Индексы правых границ ветвей в массивах, как в срезах Python."""
+        return self._entry().geometry.ends
+
+    def diagnostic_points(self) -> list[str]:
+        e = self._entry()
+
+        def fmt(x: float, y: float) -> str:
+            return f"({x+self.x0:.5g}, {y+self.y0:.5g})"
+
+        result = [f"Плотность ≈ {fmt(x,y)} м" for x, y in e.poles]
+        if e.geometry.trace is not None:
+            x, y, t = e.geometry.trace
+            valid = np.flatnonzero(np.isfinite(x) & np.isfinite(y))
+            for j in np.flatnonzero(np.diff(valid) > 1)[:8]:
+                a, b = valid[j], valid[j + 1]
+                row = f"Границы разрыва или отсечения {fmt(x[a],y[a])} … {fmt(x[b],y[b])} м"
+                if t is not None:
+                    row += f" · параметр {t[a]:.5g} … {t[b]:.5g}"
+                result.append(row)
+        return result
+
+    @property
+    def has_invalid_density(self) -> bool:
+        return self._entry().bad_density
+
+    @property
+    def is_resolution_limited(self) -> bool:
+        return self._entry().geometry.limited
+
+    @property
+    def is_sampling_limited(self) -> bool:
+        return self._entry().geometry.sampling
+
+    @property
+    def has_discontinuities(self) -> bool:
+        return self._entry().geometry.gaps
+
+    @property
+    def effective_max_dl(self) -> float:
+        return self._entry().geometry.effective
+
+    @abstractmethod
+    def to_dict(self) -> dict:
+        pass
+
+
+class _Curve(ChargeObject):
+    @property
+    def length(self) -> float:
+        return self._entry().geometry.measure
+
+    @property
+    def dl(self) -> Array:
+        return self._entry().geometry.weights.copy()
+
+
 class BodyCharge(ChargeObject, ABC):
-    """
-    Базовый абстрактный класс для плоских заряженных тел (фигур).
-    Задаётся замкнутым контуром; если контур не замкнут (зазор > _MAX_CONTOUR_GAP)
-    или имеет разрывы, ставит `is_valid = False` и возвращает пустые массивы.
-    """
+    """Вся фигура требует одного замкнутого контура."""
 
     def __init__(
         self,
@@ -1156,158 +859,450 @@ class BodyCharge(ChargeObject, ABC):
         total_charge: Optional[float] = None,
         x0: float = 0.0,
         y0: float = 0.0,
-        default_max_dl: float = DEFAULT_MAX_DL,
+        default_max_dl: Optional[float] = None,
         is_fixed: bool = True,
     ) -> None:
-        super().__init__(name, x0, y0, is_fixed, default_max_dl=default_max_dl)
+        super().__init__(name, x0, y0, is_fixed, default_max_dl)
         self.sigma_expr: str = str(sigma_expr)
         self.total_charge_val: Optional[float] = None if total_charge is None else float(total_charge)
-        self.is_valid: bool = True
+
+    def _density(self, g: _Geometry, expr: str) -> Array:
+        angle: Array = np.arctan2(g.y, g.x)
+        return eval_formula(
+            expr,
+            len(g.x),
+            ("x", "y", "r", "phi", "theta"),
+            x=g.x,
+            y=g.y,
+            r=np.hypot(g.x, g.y),
+            phi=angle,
+            theta=angle,
+        )
 
     @property
     def area(self) -> float:
-        """Площадь фигуры по текущему разбиению (м^2, восстанавливается из кэша)."""
-        self._sync_cache_with_state()
-        if not self._elements_cache:
-            self.get_elements()
-        return float(self._last_measure)
+        return self._entry().geometry.measure
 
-    @abstractmethod
-    def _contour_cache_key(self, step: float) -> tuple[Any, ...]:
-        """Уникальный ключ кэша для контура конкретного наследника."""
-        pass
+    @property
+    def dS(self) -> Array:
+        return self._entry().geometry.weights.copy()
 
-    @abstractmethod
-    def _build_contour_polyline(self, step: float) -> tuple[np.ndarray, np.ndarray, bool]:
-        """
-        Возвращает (contour_x, contour_y, contour_ok) в локальных координатах.
-        contour_ok=False означает, что контур вышел за границы или содержит NaN/Inf.
-        """
-        pass
 
-    def get_elements(
-        self,
-        max_dl: Optional[float] = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        self._sync_cache_with_state()
-        step = _resolve_max_dl(max_dl, self.default_max_dl)
-        tot_q = None if self.total_charge_val is None else float(self.total_charge_val)
-
-        cache_key = (
-            self._contour_cache_key(step),
-            str(self.sigma_expr),
-            tot_q,
-            step,
+def _settings_key(body: bool, kind: str) -> tuple[Any, ...]:
+    """Настройки отображения не влияют на кэш геометрии."""
+    cfg: AppSettings = get_settings()
+    d, r = cfg.discretization, cfg.refinement
+    key: tuple[Any, ...] = (
+        (d.max_body_cells, r.max_body_refinement_depth, r.boundary_extra_depth, r.closure_tolerance)
+        if body
+        else (d.max_curve_pieces,)
+    )
+    if kind != "free":
+        key += (
+            d.max_geometry_points,
+            r.max_refinement_depth,
+            r.curvature_tolerance,
+            r.max_jump_meters,
+            d.rough_formula_points if kind == "formula" else d.rough_bezier_points,
         )
-        cached = self._get_from_cache(cache_key)
-        if cached is not None:
-            x_loc, y_loc, dq = cached
-            return self._globalize(x_loc, y_loc, dq)
+    return key
 
-        self._notify_recalculate()
-        empty = np.array([], dtype=float)
 
-        cx, cy, contour_ok = self._build_contour_polyline(step)
-        if (
-            not contour_ok
-            or len(cx) < 3
-            or not np.all(np.isfinite(cx))
-            or not np.all(np.isfinite(cy))
-        ):
-            self._save_to_cache(cache_key, empty, empty, empty, 0.0, 0.0, False, False)
-            return empty, empty, empty
+def _formula(obj: Any, step: float, body: bool) -> _Geometry:
+    d: DiscretizationSettings = get_settings().discretization
+    if (
+        not (math.isfinite(obj.param_min) and math.isfinite(obj.param_max))
+        or obj.param_min == obj.param_max
+    ):
+        return _empty("Некорректный интервал параметра")
+    (x, y, t), limited, gaps = _sample(
+        obj._eval_xy_local,
+        obj._local_filter_mask,
+        obj.param_min,
+        obj.param_max,
+        step,
+        d.rough_formula_points,
+        d.max_geometry_points,
+        body,
+    )
+    if body:
+        if gaps:
+            return _empty("Обнаружен разрыв контура", True, limited)
+        return _mesh(x, y, step, limited)
+    return _line(x, y, step, t, limited, gaps)
 
-        max_allowed_gap = _MAX_CONTOUR_GAP
-        seg_jumps = np.hypot(np.diff(cx), np.diff(cy))
-        end_gap = float(math.hypot(float(cx[-1] - cx[0]), float(cy[-1] - cy[0])))
 
-        if (len(seg_jumps) > 0 and float(np.max(seg_jumps)) > max_allowed_gap) or end_gap > max_allowed_gap:
-            self._save_to_cache(cache_key, empty, empty, empty, 0.0, 0.0, False, False)
-            return empty, empty, empty
+def _bezier(obj: Any, step: float, closed: bool) -> _Geometry:
+    """Сегмент пересчитываем только при изменении его управляющих точек или точности."""
+    d: DiscretizationSettings = get_settings().discretization
+    n: int = len(obj.nodes)
+    count: int = n if closed or getattr(obj, "closed", False) else n - 1
+    if n < 2 or 2 * count + 1 > d.max_geometry_points:
+        return _empty("Недостаточно узлов или превышен лимит точек Безье", sampling=n >= 2)
+    budget: int = 1 + (d.max_geometry_points - 1) // count
+    for idx in list(obj._seg_cache):
+        if idx >= count:
+            del obj._seg_cache[idx]
+    xs: list[Array] = []
+    ys: list[Array] = []
+    sampling: bool = False
+    for idx in range(count):
+        u, v = obj.nodes[idx], obj.nodes[(idx + 1) % n]
+        p0, p3 = tuple(map(float, u["pos"])), tuple(map(float, v["pos"]))
+        p1 = tuple(a + float(b) for a, b in zip(p0, u["handle_out"]))
+        p2 = tuple(a + float(b) for a, b in zip(p3, v["handle_in"]))
+        key: tuple[Any, ...] = (p0, p1, p2, p3, step, budget, _settings_key(closed, "bezier"))
+        cached = obj._seg_cache.get(idx)
+        if cached is None or cached[0] != key:
 
-        if end_gap > 1e-12:
-            poly_x = np.append(cx, cx[0])
-            poly_y = np.append(cy, cy[0])
-        else:
-            poly_x = cx
-            poly_y = cy
+            def evaluate(t: Array) -> tuple[Array, Array]:
+                return BezierCharge._eval_cubic_local(t, p0, p1, p2, p3)
 
-        min_x = float(np.min(poly_x))
-        max_x = float(np.max(poly_x))
-        min_y = float(np.min(poly_y))
-        max_y = float(np.max(poly_y))
-        span_x = max_x - min_x
-        span_y = max_y - min_y
-
-        if span_x <= 0.0 or span_y <= 0.0:
-            self._save_to_cache(cache_key, empty, empty, empty, 0.0, 0.0, False, False)
-            return empty, empty, empty
-
-        eff_step = step
-        nx_est = max(1, math.ceil(span_x / eff_step))
-        ny_est = max(1, math.ceil(span_y / eff_step))
-        truncated = False
-
-        if nx_est * ny_est > _MAX_PIECES:
-            scale = math.sqrt((nx_est * ny_est) / float(_MAX_PIECES))
-            eff_step = step * scale
-            nx_est = max(1, math.ceil(span_x / eff_step))
-            ny_est = max(1, math.ceil(span_y / eff_step))
-            truncated = True
-
-        xs_1d = min_x + (np.arange(nx_est, dtype=float) + 0.5) * eff_step
-        ys_1d = min_y + (np.arange(ny_est, dtype=float) + 0.5) * eff_step
-        xs_1d = xs_1d[xs_1d <= max_x]
-        ys_1d = ys_1d[ys_1d <= max_y]
-
-        if len(xs_1d) == 0 or len(ys_1d) == 0:
-            self._save_to_cache(cache_key, empty, empty, empty, 0.0, 0.0, truncated, False)
-            return empty, empty, empty
-
-        grid_x, grid_y = np.meshgrid(xs_1d, ys_1d)
-        cand_x = grid_x.ravel()
-        cand_y = grid_y.ravel()
-
-        inside_mask = _points_in_polygon(cand_x, cand_y, poly_x, poly_y)
-        x_loc = cand_x[inside_mask]
-        y_loc = cand_y[inside_mask]
-
-        n_cells = len(x_loc)
-        if n_cells == 0:
-            self._save_to_cache(cache_key, empty, empty, empty, 0.0, 0.0, truncated, False)
-            return empty, empty, empty
-
-        if n_cells > _MAX_PIECES:
-            stride = np.linspace(0, n_cells - 1, _MAX_PIECES, dtype=int)
-            x_loc = x_loc[::stride]
-            y_loc = y_loc[::stride]
-            eff_step *= math.sqrt(float(stride))
-            n_cells = len(x_loc)
-            truncated = True
-
-        cell_area = eff_step * eff_step
-        total_area = float(n_cells) * cell_area
-
-        if tot_q is not None:
-            dq = np.full(n_cells, tot_q / float(n_cells), dtype=float)
-        else:
-            r_arr = np.hypot(x_loc, y_loc)
-            phi_arr = np.arctan2(y_loc, x_loc)
-            sigma = eval_formula(
-                self.sigma_expr,
-                n_cells,
-                var_names=("x", "y", "r", "phi", "theta"),
-                x=x_loc,
-                y=y_loc,
-                r=r_arr,
-                phi=phi_arr,
-                theta=phi_arr,
+            (x, y, _), hit, gaps = _sample(
+                evaluate,
+                lambda a, b: np.isfinite(a) & np.isfinite(b),
+                0.0,
+                1.0,
+                step,
+                d.rough_bezier_points,
+                budget,
+                closed,
+                True,
             )
-            sigma_safe = np.where(np.isfinite(sigma), sigma, 0.0)
-            dq = sigma_safe * cell_area
+            if gaps or not len(x):
+                raise ValueError("Некорректный сегмент Безье")
+            obj._seg_cache[idx] = (key, x, y, hit)
+        _, x, y, hit = obj._seg_cache[idx]
+        sampling |= hit
+        xs.append(x[1:] if idx else x)
+        ys.append(y[1:] if idx else y)
+    x, y = np.concatenate(xs), np.concatenate(ys)
+    return _mesh(x, y, step, sampling) if closed else _line(x, y, step, sampling=sampling)
 
-        self._save_to_cache(cache_key, x_loc, y_loc, dq, total_area, None, truncated, True)
-        return self._globalize(x_loc, y_loc, dq)
+
+class PointCharge(ChargeObject):
+    """Одиночный точечный заряд в точке (x0, y0)."""
+
+    def __init__(
+        self,
+        name: str,
+        x0: float,
+        y0: float,
+        q: float,
+        is_fixed: bool = True,
+        default_max_dl: Optional[float] = None,
+    ) -> None:
+        super().__init__(name, x0, y0, is_fixed, default_max_dl=default_max_dl)
+        q_val = float(q)
+        self.q: float = q_val if math.isfinite(q_val) else 0.0
+
+    def _geometry_signature(self) -> tuple[Any, ...]:
+        return ()
+
+    def _build(self, step: float) -> _Geometry:
+        return _Geometry(np.zeros(1), np.zeros(1), np.ones(1))
+
+    def to_dict(self) -> dict:
+        return {
+            "type": "PointCharge",
+            "name": self.name,
+            "x0": float(self.x0),
+            "y0": float(self.y0),
+            "q": float(self.q),
+            "is_fixed": bool(self.is_fixed),
+        }
+
+
+class FormulaCurveCharge(_Curve):
+    """
+    Заряженная кривая, заданная формулой ('parametric', 'explicit' или 'polar').
+    """
+
+    def __init__(
+        self,
+        name: str,
+        mode: str = "parametric",
+        expr1: str = "t",
+        expr2: str = "0",
+        rho_expr: str = "1e-9",
+        param_min: float = 0.0,
+        param_max: float = 1.0,
+        x_bounds: Optional[tuple[Optional[float], Optional[float]]] = (-25.0, 25.0),
+        y_bounds: Optional[tuple[Optional[float], Optional[float]]] = (-25.0, 25.0),
+        r_bounds: Optional[tuple[Optional[float], Optional[float]]] = (0.0, 25.0),
+        r_max: Optional[float] = 25.0,
+        x0: float = 0.0,
+        y0: float = 0.0,
+        default_max_dl: Optional[float] = None,
+        total_charge: Optional[float] = None,
+        is_fixed: bool = True,
+    ) -> None:
+        super().__init__(name, x0, y0, is_fixed, default_max_dl=default_max_dl)
+        self.mode: str = str(mode)
+        self.expr1: str = str(expr1)
+        self.expr2: str = str(expr2)
+        self.rho_expr: str = str(rho_expr)
+        self.param_min: float = float(param_min)
+        self.param_max: float = float(param_max)
+
+        self.x_bounds = _normalize_bounds(x_bounds)
+        self.y_bounds = _normalize_bounds(y_bounds)
+        norm_r = _normalize_bounds(r_bounds)
+        if norm_r is None and r_max is not None:
+            norm_r = (None, float(r_max))
+        self.r_bounds = norm_r
+        self.total_charge_val: Optional[float] = None if total_charge is None else float(total_charge)
+        self.invalidate_cache()
+
+    @property
+    def r_max(self) -> Optional[float]:
+        rb = _normalize_bounds(self.r_bounds)
+        return None if rb is None else rb[1]
+
+    def _eval_xy_local(self, p_vals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        n = len(p_vals)
+        if self.mode == "parametric":
+            x_loc = eval_formula(self.expr1, n, var_names=("t",), t=p_vals)
+            y_loc = eval_formula(self.expr2, n, var_names=("t",), t=p_vals)
+            return x_loc, y_loc
+
+        if self.mode == "explicit":
+            x_loc = p_vals.astype(float, copy=True)
+            y_loc = eval_formula(self.expr1, n, var_names=("x", "t"), x=p_vals, t=p_vals)
+            return x_loc, y_loc
+
+        if self.mode == "polar":
+            r_vals = eval_formula(
+                self.expr1,
+                n,
+                var_names=("phi", "theta", "t"),
+                phi=p_vals,
+                theta=p_vals,
+                t=p_vals,
+            )
+            x_loc = r_vals * np.cos(p_vals)
+            y_loc = r_vals * np.sin(p_vals)
+            return x_loc, y_loc
+
+        raise ValueError(f"Неизвестный режим кривой: {self.mode}")
+
+    def _local_filter_mask(self, x_loc: np.ndarray, y_loc: np.ndarray) -> np.ndarray:
+        """Отсекает невалидные точки и выход за заданные границы x, y, r."""
+        mask = np.isfinite(x_loc) & np.isfinite(y_loc)
+
+        xb = _normalize_bounds(self.x_bounds) if self.mode == "parametric" else None
+        if xb is not None:
+            if xb[0] is not None:
+                mask &= x_loc >= xb[0]
+            if xb[1] is not None:
+                mask &= x_loc <= xb[1]
+
+        yb = _normalize_bounds(self.y_bounds) if self.mode != "polar" else None
+        if yb is not None:
+            if yb[0] is not None:
+                mask &= y_loc >= yb[0]
+            if yb[1] is not None:
+                mask &= y_loc <= yb[1]
+
+        rb = _normalize_bounds(self.r_bounds) if self.mode == "polar" else None
+        if rb is not None:
+            r_loc = np.hypot(x_loc, y_loc)
+            if rb[0] is not None:
+                mask &= r_loc >= rb[0]
+            if rb[1] is not None:
+                mask &= r_loc <= rb[1]
+
+        return mask
+
+    def _geometry_signature(self) -> tuple[Any, ...]:
+        return (
+            _settings_key(False, "formula"),
+            self.mode,
+            self.expr1,
+            self.expr2,
+            self.param_min,
+            self.param_max,
+            _normalize_bounds(self.x_bounds),
+            _normalize_bounds(self.y_bounds),
+            _normalize_bounds(self.r_bounds),
+        )
+
+    def _build(self, step: float) -> _Geometry:
+        return _formula(self, step, False)
+
+    def _density(self, g: _Geometry, expr: str) -> Array:
+        s: Array = np.cumsum(g.weights) - 0.5 * g.weights
+        variables: dict[str, Array] = {"x": g.x, "y": g.y, "s": s, "t": g.param}
+        if self.mode == "polar":
+            variables.update(phi=g.param, theta=g.param, r=np.hypot(g.x, g.y))
+        return eval_formula(expr, len(s), tuple(variables), **variables)
+
+    def to_dict(self) -> dict:
+        return {
+            "type": "FormulaCurveCharge",
+            "name": self.name,
+            "mode": str(self.mode),
+            "expr1": str(self.expr1),
+            "expr2": str(self.expr2),
+            "rho_expr": str(self.rho_expr),
+            "param_min": float(self.param_min),
+            "param_max": float(self.param_max),
+            "x_bounds": _normalize_bounds(self.x_bounds),
+            "y_bounds": _normalize_bounds(self.y_bounds),
+            "r_bounds": _normalize_bounds(self.r_bounds),
+            "r_max": self.r_max,
+            "x0": float(self.x0),
+            "y0": float(self.y0),
+            "default_max_dl": float(self.default_max_dl),
+            "total_charge": None if self.total_charge_val is None else float(self.total_charge_val),
+            "is_fixed": bool(self.is_fixed),
+        }
+
+
+class BezierCharge(_Curve):
+    """
+    Составная кубическая кривая Безье по узлам с ручками:
+    каждый узел — {"pos": (x, y), "handle_in": (dx, dy), "handle_out": (dx, dy)}
+    в локальных координатах относительно (x0, y0).
+    """
+
+    def __init__(
+        self,
+        name: str,
+        nodes: list[dict[str, Any]],
+        rho_expr: str = "1e-9",
+        x0: float = 0.0,
+        y0: float = 0.0,
+        default_max_dl: Optional[float] = None,
+        total_charge: Optional[float] = None,
+        is_fixed: bool = True,
+        closed: bool = False,
+    ) -> None:
+        super().__init__(name, x0, y0, is_fixed, default_max_dl=default_max_dl)
+        self.closed: bool = bool(closed)
+        self.nodes: list[dict[str, Any]] = nodes
+        self.rho_expr: str = str(rho_expr)
+        self.total_charge_val: Optional[float] = None if total_charge is None else float(total_charge)
+        self._seg_cache: dict[int, tuple[tuple[Any, ...], np.ndarray, np.ndarray, bool]] = {}
+        self.invalidate_cache()
+
+    @staticmethod
+    def _node_tuple(node: dict[str, Any]) -> tuple[float, float, float, float, float, float]:
+        pos = node["pos"]
+        h_in = node["handle_in"]
+        h_out = node["handle_out"]
+        return (
+            float(pos[0]),
+            float(pos[1]),
+            float(h_in[0]),
+            float(h_in[1]),
+            float(h_out[0]),
+            float(h_out[1]),
+        )
+
+    def _nodes_signature(self) -> tuple[tuple[float, float, float, float, float, float], ...]:
+        return tuple(self._node_tuple(n) for n in self.nodes)
+
+    @staticmethod
+    def _eval_cubic_local(
+        t: np.ndarray,
+        p0: tuple[float, float],
+        p1: tuple[float, float],
+        p2: tuple[float, float],
+        p3: tuple[float, float],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        u = 1.0 - t
+        u2 = u * u
+        t2 = t * t
+        w0 = u2 * u
+        w1 = 3.0 * u2 * t
+        w2 = 3.0 * u * t2
+        w3 = t2 * t
+        x = w0 * p0[0] + w1 * p1[0] + w2 * p2[0] + w3 * p3[0]
+        y = w0 * p0[1] + w1 * p1[1] + w2 * p2[1] + w3 * p3[1]
+        return x, y
+
+    def _geometry_signature(self) -> tuple[Any, ...]:
+        return (_settings_key(False, "bezier"), self._nodes_signature(), self.closed)
+
+    def _build(self, step: float) -> _Geometry:
+        return _bezier(self, step, False)
+
+    def to_dict(self) -> dict:
+        clean_nodes = [
+            {
+                "pos": [float(n["pos"][0]), float(n["pos"][1])],
+                "handle_in": [float(n["handle_in"][0]), float(n["handle_in"][1])],
+                "handle_out": [float(n["handle_out"][0]), float(n["handle_out"][1])],
+            }
+            for n in self.nodes
+        ]
+        return {
+            "type": "BezierCharge",
+            "closed": self.closed,
+            "name": self.name,
+            "nodes": clean_nodes,
+            "rho_expr": str(self.rho_expr),
+            "total_charge": None if self.total_charge_val is None else float(self.total_charge_val),
+            "x0": float(self.x0),
+            "y0": float(self.y0),
+            "default_max_dl": float(self.default_max_dl),
+            "is_fixed": bool(self.is_fixed),
+        }
+
+
+class FreehandCharge(_Curve):
+    """
+    Линия, нарисованная от руки (в локальных координатах относительно x0, y0).
+    """
+
+    def __init__(
+        self,
+        name: str,
+        points: list[tuple[float, float]] | np.ndarray,
+        total_charge: Optional[float] = None,
+        rho_expr: str = "1e-9",
+        x0: float = 0.0,
+        y0: float = 0.0,
+        default_max_dl: Optional[float] = None,
+        is_fixed: bool = True,
+    ) -> None:
+        super().__init__(name, x0, y0, is_fixed, default_max_dl=default_max_dl)
+        self.points: np.ndarray = np.asarray(points, dtype=float)
+        self.total_charge_val: Optional[float] = None if total_charge is None else float(total_charge)
+        self.rho_expr: str = str(rho_expr)
+        self.invalidate_cache()
+
+    def _points_signature(self) -> tuple[tuple[int, ...], bytes]:
+        pts = np.asarray(self.points, dtype=float)
+        if pts.ndim != 2:
+            return pts.shape, b""
+        contiguous = np.ascontiguousarray(pts)
+        return contiguous.shape, contiguous.tobytes()
+
+    def _geometry_signature(self) -> tuple[Any, ...]:
+        return (_settings_key(False, "free"), self._points_signature())
+
+    def _build(self, step: float) -> _Geometry:
+        pts: Array = np.asarray(self.points, dtype=float)
+        if pts.ndim != 2 or pts.shape[1] < 2:
+            return _empty("Некорректный массив точек")
+        return _line(pts[:, 0], pts[:, 1], step)
+
+    def to_dict(self) -> dict:
+        pts_arr = np.asarray(self.points, dtype=float)
+        pts_list = pts_arr.tolist() if pts_arr.ndim == 2 else []
+        return {
+            "type": "FreehandCharge",
+            "name": self.name,
+            "points": pts_list,
+            "total_charge": None if self.total_charge_val is None else float(self.total_charge_val),
+            "rho_expr": str(self.rho_expr),
+            "x0": float(self.x0),
+            "y0": float(self.y0),
+            "default_max_dl": float(self.default_max_dl),
+            "is_fixed": bool(self.is_fixed),
+        }
 
 
 class FormulaBodyCharge(BodyCharge):
@@ -1328,7 +1323,7 @@ class FormulaBodyCharge(BodyCharge):
         r_max: Optional[float] = 25.0,
         x0: float = 0.0,
         y0: float = 0.0,
-        default_max_dl: float = DEFAULT_MAX_DL,
+        default_max_dl: Optional[float] = None,
         total_charge: Optional[float] = None,
         is_fixed: bool = True,
     ) -> None:
@@ -1355,35 +1350,6 @@ class FormulaBodyCharge(BodyCharge):
         self.r_bounds = norm_r
         self.invalidate_cache()
 
-    def _geometry_signature(self) -> tuple[Any, ...]:
-        return (
-            _resolve_max_dl(self.default_max_dl),
-            str(self.mode),
-            str(self.expr1),
-            str(self.expr2),
-            str(self.sigma_expr),
-            float(self.param_min),
-            float(self.param_max),
-            _normalize_bounds(self.x_bounds),
-            _normalize_bounds(self.y_bounds),
-            _normalize_bounds(self.r_bounds),
-            None if self.total_charge_val is None else float(self.total_charge_val),
-        )
-
-    def _contour_cache_key(self, step: float) -> tuple[Any, ...]:
-        return (
-            "FormulaBody",
-            str(self.mode),
-            str(self.expr1),
-            str(self.expr2),
-            float(self.param_min),
-            float(self.param_max),
-            _normalize_bounds(self.x_bounds),
-            _normalize_bounds(self.y_bounds),
-            _normalize_bounds(self.r_bounds),
-            step,
-        )
-
     def _eval_xy_local(self, p_vals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         n = len(p_vals)
         if self.mode == "parametric":
@@ -1404,64 +1370,53 @@ class FormulaBodyCharge(BodyCharge):
             y_loc = r_vals * np.sin(p_vals)
             return x_loc, y_loc
 
-        raise ValueError(f"Режим '{self.mode}' не поддерживается для замкнутой фигуры (используйте parametric или polar).")
+        raise ValueError(
+            f"Режим '{self.mode}' не поддерживается для замкнутой фигуры (используйте parametric или polar)."
+        )
 
-    def _check_bounds_all(self, x_loc: np.ndarray, y_loc: np.ndarray) -> bool:
-        if len(x_loc) == 0 or not (np.all(np.isfinite(x_loc)) and np.all(np.isfinite(y_loc))):
-            return False
+    def _local_filter_mask(self, x_loc: np.ndarray, y_loc: np.ndarray) -> np.ndarray:
+        """Отсекает невалидные точки и выход за заданные границы x, y, r."""
+        mask = np.isfinite(x_loc) & np.isfinite(y_loc)
 
-        xb = _normalize_bounds(self.x_bounds)
+        xb = _normalize_bounds(self.x_bounds) if self.mode == "parametric" else None
         if xb is not None:
-            if xb[0] is not None and np.any(x_loc < xb[0]):
-                return False
-            if xb[1] is not None and np.any(x_loc > xb[1]):
-                return False
+            if xb[0] is not None:
+                mask &= x_loc >= xb[0]
+            if xb[1] is not None:
+                mask &= x_loc <= xb[1]
 
-        yb = _normalize_bounds(self.y_bounds)
+        yb = _normalize_bounds(self.y_bounds) if self.mode != "polar" else None
         if yb is not None:
-            if yb[0] is not None and np.any(y_loc < yb[0]):
-                return False
-            if yb[1] is not None and np.any(y_loc > yb[1]):
-                return False
+            if yb[0] is not None:
+                mask &= y_loc >= yb[0]
+            if yb[1] is not None:
+                mask &= y_loc <= yb[1]
 
-        rb = _normalize_bounds(self.r_bounds)
+        rb = _normalize_bounds(self.r_bounds) if self.mode == "polar" else None
         if rb is not None:
             r_loc = np.hypot(x_loc, y_loc)
-            if rb[0] is not None and np.any(r_loc < rb[0]):
-                return False
-            if rb[1] is not None and np.any(r_loc > rb[1]):
-                return False
+            if rb[0] is not None:
+                mask &= r_loc >= rb[0]
+            if rb[1] is not None:
+                mask &= r_loc <= rb[1]
 
-        return True
+        return mask
 
-    def _build_contour_polyline(self, step: float) -> tuple[np.ndarray, np.ndarray, bool]:
-        empty = np.array([], dtype=float)
-        p_min = float(self.param_min)
-        p_max = float(self.param_max)
-        if p_min == p_max or not (math.isfinite(p_min) and math.isfinite(p_max)):
-            return empty, empty, False
+    def _geometry_signature(self) -> tuple[Any, ...]:
+        return (
+            _settings_key(True, "formula"),
+            self.mode,
+            self.expr1,
+            self.expr2,
+            self.param_min,
+            self.param_max,
+            _normalize_bounds(self.x_bounds),
+            _normalize_bounds(self.y_bounds),
+            _normalize_bounds(self.r_bounds),
+        )
 
-        p_rough = p_min + (p_max - p_min) * _T_ROUGH_FORMULA
-        xr, yr = self._eval_xy_local(p_rough)
-        if not self._check_bounds_all(xr, yr):
-            return empty, empty, False
-
-        dl_r = np.hypot(np.diff(xr), np.diff(yr))
-        approx_len = float(np.sum(dl_r))
-        max_step_r = float(np.max(dl_r)) if len(dl_r) > 0 else 0.0
-        if not math.isfinite(approx_len) or approx_len <= 0.0:
-            return empty, empty, False
-
-        n_by_len = math.ceil(approx_len / step)
-        n_by_max = math.ceil((len(_T_ROUGH_FORMULA) - 1) * max_step_r / step) if max_step_r > 0.0 else 1
-        n_samples = min(_MAX_PIECES, max(64, n_by_len, n_by_max))
-
-        p_dense = np.linspace(p_min, p_max, n_samples + 1)
-        x_dense, y_dense = self._eval_xy_local(p_dense)
-        if not self._check_bounds_all(x_dense, y_dense):
-            return empty, empty, False
-
-        return x_dense, y_dense, True
+    def _build(self, step: float) -> _Geometry:
+        return _formula(self, step, True)
 
     def to_dict(self) -> dict:
         return {
@@ -1494,7 +1449,7 @@ class BezierBodyCharge(BodyCharge):
         sigma_expr: str = "1e-9",
         x0: float = 0.0,
         y0: float = 0.0,
-        default_max_dl: float = DEFAULT_MAX_DL,
+        default_max_dl: Optional[float] = None,
         total_charge: Optional[float] = None,
         is_fixed: bool = True,
     ) -> None:
@@ -1508,91 +1463,17 @@ class BezierBodyCharge(BodyCharge):
             is_fixed=is_fixed,
         )
         self.nodes: list[dict[str, Any]] = nodes
-        self._seg_cache: dict[int, tuple[tuple[Any, ...], np.ndarray, np.ndarray]] = {}
+        self._seg_cache: dict[int, tuple[tuple[Any, ...], np.ndarray, np.ndarray, bool]] = {}
         self.invalidate_cache()
 
     def _nodes_signature(self) -> tuple[tuple[float, float, float, float, float, float], ...]:
         return tuple(BezierCharge._node_tuple(n) for n in self.nodes)
 
     def _geometry_signature(self) -> tuple[Any, ...]:
-        return (
-            _resolve_max_dl(self.default_max_dl),
-            str(self.sigma_expr),
-            None if self.total_charge_val is None else float(self.total_charge_val),
-        )
+        return (_settings_key(True, "bezier"), self._nodes_signature())
 
-    def _contour_cache_key(self, step: float) -> tuple[Any, ...]:
-        return ("BezierBody", self._nodes_signature(), step)
-
-    def invalidate_cache(self) -> None:
-        self._seg_cache.clear()
-        super().invalidate_cache()
-
-    def _get_closed_segment(self, seg_idx: int, step: float) -> tuple[np.ndarray, np.ndarray]:
-        n_nodes = len(self.nodes)
-        n0 = self.nodes[seg_idx]
-        n1 = self.nodes[(seg_idx + 1) % n_nodes]
-
-        p0 = (float(n0["pos"][0]), float(n0["pos"][1]))
-        h_out = (float(n0["handle_out"][0]), float(n0["handle_out"][1]))
-        p3 = (float(n1["pos"][0]), float(n1["pos"][1]))
-        h_in = (float(n1["handle_in"][0]), float(n1["handle_in"][1]))
-
-        seg_key = (p0, h_out, p3, h_in, step)
-        cached = self._seg_cache.get(seg_idx)
-        if cached is not None and cached[0] == seg_key:
-            return cached[1], cached[2]
-
-        p1 = (p0[0] + h_out[0], p0[1] + h_out[1])
-        p2 = (p3[0] + h_in[0], p3[1] + h_in[1])
-
-        xr, yr = BezierCharge._eval_cubic_local(_T_ROUGH_BEZIER, p0, p1, p2, p3)
-        rough_dl = np.hypot(np.diff(xr), np.diff(yr))
-        approx_len = float(np.sum(rough_dl))
-        max_rough_step = float(np.max(rough_dl))
-
-        if not math.isfinite(approx_len) or approx_len <= 0.0:
-            empty = np.array([], dtype=float)
-            self._seg_cache[seg_idx] = (seg_key, empty, empty)
-            return empty, empty
-
-        n_by_len = math.ceil(approx_len / step)
-        n_by_max = math.ceil((len(_T_ROUGH_BEZIER) - 1) * max_rough_step / step) if max_rough_step > 0.0 else 1
-        n_samples = min(_MAX_PIECES, max(8, n_by_len * 2, n_by_max * 2))
-
-        t_grid = np.linspace(0.0, 1.0, n_samples + 1)
-        x_seg, y_seg = BezierCharge._eval_cubic_local(t_grid, p0, p1, p2, p3)
-
-        self._seg_cache[seg_idx] = (seg_key, x_seg, y_seg)
-        return x_seg, y_seg
-
-    def _build_contour_polyline(self, step: float) -> tuple[np.ndarray, np.ndarray, bool]:
-        empty = np.array([], dtype=float)
-        n_nodes = len(self.nodes)
-        if n_nodes < 2:
-            self._seg_cache.clear()
-            return empty, empty, False
-
-        for key in list(self._seg_cache.keys()):
-            if key >= n_nodes:
-                del self._seg_cache[key]
-
-        xs: list[np.ndarray] = []
-        ys: list[np.ndarray] = []
-        for idx in range(n_nodes):
-            sx, sy = self._get_closed_segment(idx, step)
-            if len(sx) > 0:
-                if xs:
-                    xs.append(sx[1:])
-                    ys.append(sy[1:])
-                else:
-                    xs.append(sx)
-                    ys.append(sy)
-
-        if not xs:
-            return empty, empty, False
-
-        return np.concatenate(xs), np.concatenate(ys), True
+    def _build(self, step: float) -> _Geometry:
+        return _bezier(self, step, True)
 
     def to_dict(self) -> dict:
         clean_nodes = [
@@ -1627,7 +1508,7 @@ class FreehandBodyCharge(BodyCharge):
         total_charge: Optional[float] = None,
         x0: float = 0.0,
         y0: float = 0.0,
-        default_max_dl: float = DEFAULT_MAX_DL,
+        default_max_dl: Optional[float] = None,
         is_fixed: bool = True,
     ) -> None:
         super().__init__(
@@ -1645,30 +1526,18 @@ class FreehandBodyCharge(BodyCharge):
     def _points_signature(self) -> tuple[tuple[int, ...], bytes]:
         pts = np.asarray(self.points, dtype=float)
         if pts.ndim != 2:
-            return (pts.ndim, pts.shape), b""
+            return pts.shape, b""
         contiguous = np.ascontiguousarray(pts)
         return contiguous.shape, contiguous.tobytes()
 
     def _geometry_signature(self) -> tuple[Any, ...]:
-        return (
-            _resolve_max_dl(self.default_max_dl),
-            self._points_signature(),
-            None if self.total_charge_val is None else float(self.total_charge_val),
-            str(self.sigma_expr),
-        )
+        return (_settings_key(True, "free"), self._points_signature())
 
-    def _contour_cache_key(self, step: float) -> tuple[Any, ...]:
-        pts_shape, pts_bytes = self._points_signature()
-        return ("FreehandBody", pts_shape, pts_bytes, step)
-
-    def _build_contour_polyline(self, step: float) -> tuple[np.ndarray, np.ndarray, bool]:
-        empty = np.array([], dtype=float)
-        pts = np.asarray(self.points, dtype=float)
-        if pts.ndim != 2 or pts.shape[0] < 3 or pts.shape[1] < 2:
-            return empty, empty, False
-        if not np.all(np.isfinite(pts[:, :2])):
-            return empty, empty, False
-        return pts[:, 0], pts[:, 1], True
+    def _build(self, step: float) -> _Geometry:
+        pts: Array = np.asarray(self.points, dtype=float)
+        if pts.ndim != 2 or pts.shape[1] < 2:
+            return _empty("Некорректный массив точек")
+        return _mesh(pts[:, 0], pts[:, 1], step, False)
 
     def to_dict(self) -> dict:
         pts_arr = np.asarray(self.points, dtype=float)
@@ -1684,3 +1553,207 @@ class FreehandBodyCharge(BodyCharge):
             "default_max_dl": float(self.default_max_dl),
             "is_fixed": bool(self.is_fixed),
         }
+
+
+class AnalyticSource(ChargeObject):
+    """Идеальный источник. Угол прямой отсчитывается от оси X в градусах."""
+
+    title = "Аналитический источник"
+
+    def __init__(
+        self,
+        name: str,
+        x0: float = 0.0,
+        y0: float = 0.0,
+        density: float = 1e-9,
+        angle: float = 90.0,
+        separation: float = 4.0,
+        reference: float = 1.0,
+    ) -> None:
+        super().__init__(name, x0, y0)
+        self.density, self.angle, self.separation, self.reference = map(
+            float, (density, angle, separation, reference)
+        )
+        if (
+            not all(math.isfinite(v) for v in (self.density, self.angle, self.separation, self.reference))
+            or min(self.reference, self.separation) <= 0
+        ):
+            raise ValueError("Проверьте параметры источника")
+
+    def _geometry_signature(self) -> tuple[Any, ...]:
+        return ()
+
+    def _build(self, step: float) -> _Geometry:
+        return _Geometry(np.empty(0), np.empty(0), np.empty(0))
+
+    def get_elements(self, max_dl: Optional[float] = None) -> Triple:
+        return np.empty(0), np.empty(0), np.empty(0)
+
+    @property
+    def error_message(self) -> Optional[str]:
+        return (
+            None
+            if all(
+                math.isfinite(v)
+                for v in (self.x0, self.y0, self.angle, self.density, self.reference, self.separation)
+            )
+            and min(self.reference, self.separation) > 0
+            else "Некорректные параметры"
+        )
+
+    @property
+    def is_truncated(self) -> bool:
+        return False
+
+    @property
+    def total_charge(self) -> float:
+        return math.nan
+
+    @property
+    def normal(self) -> tuple[float, float]:
+        a = math.radians(self.angle)
+        return round(math.sin(a), 15), -round(math.cos(a), 15)
+
+    def to_dict(self) -> dict:
+        return dict(
+            type=type(self).__name__,
+            name=self.name,
+            x0=self.x0,
+            y0=self.y0,
+            angle=self.angle,
+            density=self.density,
+            separation=self.separation,
+            reference=self.reference,
+        )
+
+    @abstractmethod
+    def profile(self, d: Array) -> tuple[Array, Array]:
+        """Потенциал и нормальная составляющая E на знаковом расстоянии d."""
+
+    def contribution(self, x: Array, y: Array) -> Triple:
+        nx, ny = self.normal
+        d = (x - self.x0) * nx + (y - self.y0) * ny
+        d = np.where(abs(d) < 1e-14, 0.0, d)
+        if self.density == 0:
+            return tuple(np.zeros_like(d) for _ in range(3))
+        v, e = self.profile(d)
+        return v, e * nx, e * ny
+
+
+class InfiniteLineCharge(AnalyticSource):
+    title = "Бесконечная нить"
+
+    def profile(self, d: Array) -> tuple[Array, Array]:
+        k = 2 * K_COULOMB * self.density
+        safe = np.where(d == 0, np.nan, d)
+        return k * np.log(self.reference / abs(safe)), k / safe
+
+
+class InfinitePlaneCharge(AnalyticSource):
+    title = "Бесконечная плоскость"
+
+    def profile(self, d: Array) -> tuple[Array, Array]:
+        k = self.density / (2 * EPS_0)
+        return -k * abs(d), np.where(d == 0, np.nan, k * np.sign(d))
+
+
+class IdealCapacitor(AnalyticSource):
+    title = "Плоский конденсатор"
+
+    def profile(self, d: Array) -> tuple[Array, Array]:
+        half = self.separation / 2
+        k = self.density / EPS_0
+        e = np.where(abs(d) < half, k, 0.0)
+        return -k * np.clip(d, -half, half), np.where(abs(abs(d) - half) < 1e-14, np.nan, e)
+
+
+def _poles(obj: ChargeObject, g: _Geometry, expr: str) -> list[tuple[float, float]]:
+    """Ищем нули знаменателей на ветвях, а у фигуры также на сечениях ячеек.
+    Это численная диагностика, не доказательство сходимости произвольного интеграла.
+    """
+    if g.trace is None:
+        return []
+    x, y, t = g.trace
+    body = isinstance(obj, BodyCharge)
+
+    def variables(a: Array, b: Array, u: Optional[Array], s: Array) -> dict[str, Array]:
+        values = {"x": a, "y": b}
+        if body:
+            angle = np.arctan2(b, a)
+            values.update(r=np.hypot(a, b), phi=angle, theta=angle)
+        else:
+            values.update(s=s)
+            if u is not None:
+                values.update(t=u)
+                if obj.mode == "polar":
+                    values.update(r=np.hypot(a, b), phi=u, theta=u)
+        return values
+
+    arc = np.r_[0.0, np.cumsum(np.nan_to_num(np.hypot(np.diff(x), np.diff(y)), nan=0.0))]
+    names = tuple(variables(x, y, t, arc))
+    f = parse_math_expression(expr, names)
+    parsed = getattr(f, "symbolic", None)
+    if parsed is None:
+        return []
+    factors = [
+        term.base
+        for term in parsed.atoms(sp.Pow)
+        if term.exp.is_number and term.exp.is_real and term.exp <= -1 and term.base.free_symbols
+    ]
+    factors.extend(sp.cos(term.args[0]) for term in parsed.atoms(sp.tan))
+    if not factors:
+        return []
+    good = np.isfinite(x) & np.isfinite(y)
+    i = np.flatnonzero(good[:-1] & good[1:])
+    a, b = x[i], y[i]
+    c, d = x[i + 1], y[i + 1]
+    if body:
+        radius = 0.5 * np.sqrt(g.weights)
+        a, b = np.r_[a, g.x - radius, g.x], np.r_[b, g.y, g.y - radius]
+        c, d = np.r_[c, g.x + radius, g.x], np.r_[d, g.y, g.y + radius]
+    found: list[tuple[float, float]] = []
+    for base in factors:
+        if base.func == sp.Abs:
+            base = base.args[0]
+        den = sp.lambdify([sp.Symbol(n) for n in names], base, "numpy")
+
+        def at(idx: Array, z: Array) -> dict[str, Array]:
+            j = None if body else i[idx]
+            u = None if t is None else t[j] + z * (t[j + 1] - t[j])
+            path = z if body else arc[j] + z * (arc[j + 1] - arc[j])
+            return variables(a[idx] + z * (c[idx] - a[idx]), b[idx] + z * (d[idx] - b[idx]), u, path)
+
+        def value(idx: Array, z: Array) -> Array:
+            return np.broadcast_to(np.asarray(den(**at(idx, z)), float), idx.shape)
+
+        full = np.arange(len(a))
+        start = value(full, np.zeros(len(a)))
+        stop = value(full, np.ones(len(a)))
+        hit = (start == 0) | (stop == 0) | (np.signbit(start) != np.signbit(stop))
+        idx = np.flatnonzero(hit)[:128]
+        if not len(idx):
+            continue
+        lo, hi = np.zeros(len(idx)), np.ones(len(idx))
+        for _ in range(42):
+            mid = (lo + hi) * 0.5
+            v = value(idx, mid)
+            left = (np.signbit(v) == np.signbit(start[idx])) & (v != 0)
+            lo, hi = np.where(left, mid, lo), np.where(left, hi, mid)
+        root = np.where(start[idx] == 0, 0.0, np.where(stop[idx] == 0, 1.0, (lo + hi) / 2))
+        center = at(idx, root)
+        # При полюсе |ρ| растёт примерно как 1/расстояние или быстрее.
+        bad = np.zeros(len(idx), bool)
+        for side in (-1, 1):
+            z = root + side * 1e-3
+            near = np.abs(f(**at(idx, root + side * 1e-6)))
+            far = np.abs(f(**at(idx, z)))
+            bad |= (z >= 0) & (z <= 1) & ((near > far * 650) | ~np.isfinite(near))
+        if body:
+            bad &= _points_in_polygon(center["x"], center["y"], x, y) | (idx < len(i))
+        for j in np.flatnonzero(bad):
+            pt = (float(center["x"][j]), float(center["y"][j]))
+            if all(math.dist(pt, old) > 1e-5 for old in found):
+                found.append(pt)
+            if len(found) == 8:
+                return found
+    return found
