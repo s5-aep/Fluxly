@@ -6,8 +6,8 @@ from PySide6.QtGui import QPainter, QPaintEvent
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QPushButton
 
-KEYS = ("H", "Q", "F", "B", "P", "Shift+F", "Shift+B", "Shift+P")
-FILES = ("hand", "charge", "function", "bezier", "pencil", "area", "loop", "sketch")
+KEYS = ("H", "Q", "F", "B", "P", "Shift+F", "Shift+B", "Shift+P", "L")
+FILES = ("hand", "charge", "function", "bezier", "pencil", "area", "loop", "sketch", "probe")
 
 
 class ToolButton(QPushButton):

@@ -6,6 +6,7 @@ import numpy as np
 from PySide6.QtCore import Qt, QPointF, QRectF, QLineF
 from PySide6.QtGui import (
     QLinearGradient,
+    QPainterPath,
     QPainter,
     QPen,
     QColor,
@@ -29,6 +30,22 @@ from core.objects import (
     BezierCharge,
     BezierBodyCharge,
 )
+
+
+def set_node(node: dict, key: str, x: float, y: float, mods: Qt.KeyboardModifiers) -> None:
+    if key == "pos":
+        node[key] = (x, y)
+        return
+    a, b = node["pos"]
+    u, v = x - a, y - b
+    if mods & Qt.ShiftModifier:
+        step = math.pi / 4
+        angle = step * round(math.atan2(v, u) / step)
+        length = math.hypot(u, v)
+        u, v = length * math.cos(angle), length * math.sin(angle)
+    node[key] = (u, v)
+    if not mods & Qt.AltModifier:
+        node["handle_in" if key == "handle_out" else "handle_out"] = (-u, -v)
 
 
 class Canvas(QWidget):
@@ -127,6 +144,13 @@ class Canvas(QWidget):
                         g.drawLine(QPointF(0, pt.y()), QPointF(self.width(), pt.y()))
                     else:
                         g.drawLine(QPointF(pt.x(), 0), QPointF(pt.x(), self.height()))
+        if w.field and p.lines:
+            self.draw_field_lines(g, w.field[4])
+        if w.field:
+            self.draw_contours(g, w.field[5])
+        else:
+            self._overlay = None
+            self._paths = {}
         if w.field and p.layers[1]:
             self.vectors(g)
         g.setFont(QFont("Sans Serif", 9))
@@ -243,9 +267,7 @@ class Canvas(QWidget):
                     8 if i == getattr(self, "highlight", -1) else 4,
                 )
             g.setBrush(Qt.NoBrush)
-            if w.tool == 1 and (
-                isinstance(current, BezierBodyCharge) or getattr(current, "closed", False)
-            ):
+            if w.tool == 1 and (isinstance(current, BezierBodyCharge) or getattr(current, "closed", False)):
                 path.cubicTo(prev, first_in, first_pos)
             g.drawPath(path)
             if w.tool in (4, 7) and len(nodes) >= 2:
@@ -292,6 +314,108 @@ class Canvas(QWidget):
                     f"φ   ·   {p.percentile:g}-й процентиль" if p.auto else "φ   ·   ручная шкала",
                 )
         g.end()
+
+    def draw_contours(self, g: QPainter, overlay) -> None:
+        p = self.w.project
+        colors = self.w.colors
+        if getattr(self, "_overlay", None) is not overlay:
+            self._overlay = overlay
+            self._paths = {}
+        origin = self.screen(0, 0)
+        scale = self.scale()
+        used: list[QRectF] = []
+
+        def draw(edges: np.ndarray, color: str, thickness: float, text: str) -> None:
+            if edges is None or not len(edges):
+                return
+            key = id(edges)
+            if key not in self._paths:
+                path = QPainterPath()
+                for a, b in edges.tolist():
+                    path.moveTo(a.real, a.imag)
+                    path.lineTo(b.real, b.imag)
+                self._paths[key] = path
+            g.save()
+            g.translate(origin)
+            g.scale(scale, -scale)
+            pen = QPen(QColor(color), thickness)
+            pen.setCosmetic(True)
+            pen.setCapStyle(Qt.RoundCap)
+            g.setPen(pen)
+            g.setBrush(Qt.NoBrush)
+            g.drawPath(self._paths[key])
+            g.restore()
+            if text:
+                for t in (0.32, 0.68, 0.15, 0.85, 0.5, 0.06, 0.94):
+                    z = edges[int(len(edges) * t), 0]
+                    rect = QRectF(0, 0, g.fontMetrics().horizontalAdvance(text) + 10, 19)
+                    rect.moveCenter(self.screen(z.real, z.imag))
+                    if not self.rect().adjusted(6, 35, -6, -35).contains(rect.toRect()):
+                        continue
+                    if any(rect.intersects(r) for r in used):
+                        continue
+                    used.append(rect.adjusted(-7, -4, 7, 4))
+                    g.save()
+                    g.setPen(Qt.NoPen)
+                    g.setBrush(QColor(17, 21, 30, 220))
+                    g.drawRoundedRect(rect, 4, 4)
+                    g.setPen(QColor(color))
+                    g.drawText(rect, Qt.AlignCenter, text)
+                    g.restore()
+                    break
+
+        if p.equip:
+            for level, edges in overlay.potentials:
+                zero = level == 0 and p.highlight_zero
+                draw(
+                    edges,
+                    colors["Нулевой потенциал" if zero else "Эквипотенциали"],
+                    p.equip_width * (1.8 if zero else 1),
+                    f"{level:.3g} В" if p.equip_labels else "",
+                )
+        if p.iso:
+            for angle, edges in overlay.slopes:
+                draw(edges, colors["Изоклины"], p.iso_width, f"{angle:g}°" if p.iso_labels else "")
+        if p.probe and overlay.point == complex(*p.probe):
+            color = colors["Линии через точку"]
+            draw(overlay.probe_level, color, 2.2, "")
+            self.draw_field_lines(g, overlay.probe_line, color)
+            g.save()
+            g.setPen(QPen(QColor(color), 2))
+            g.setBrush(QColor("#161828"))
+            g.drawEllipse(self.screen(*p.probe), 5, 5)
+            g.restore()
+
+    def draw_field_lines(self, g: QPainter, lines: list[np.ndarray], tint: str | None = None) -> None:
+        g.save()
+        color = QColor(tint or self.w.colors["Силовые линии"])
+        pen = QPen(color, 2.2 if tint else self.w.project.line_width)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        g.setPen(pen)
+        scale = self.scale()
+        origin = self.screen(0, 0)
+        for path in lines:
+            path = path.tolist()
+            poly = QPolygonF(
+                [QPointF(origin.x() + z.real * scale, origin.y() - z.imag * scale) for z in path]
+            )
+            g.drawPolyline(poly)
+            # Метки направления имеют постоянный экранный размер.
+            distance = 20.0
+            for i in range(1, len(path)):
+                delta = path[i] - path[i - 1]
+                length = abs(delta) * scale
+                distance += length
+                if distance < 110 or length == 0 or (len(path) - i) * length < 45:
+                    continue
+                distance = 0.0
+                tip = poly[i]
+                unit = delta / abs(delta)
+                for side in (-1, 1):
+                    wing = unit * complex(7, side * 3.5)
+                    g.drawLine(tip, tip + QPointF(-wing.real, wing.imag))
+        g.restore()
 
     def vectors(self, g: QPainter) -> None:
         """Узлы привязаны к началу мировых координат. При сдвиге считаем только новые."""
@@ -340,9 +464,7 @@ class Canvas(QWidget):
             end = QPointF(px, py) + delta * 0.5
             lines.append(QLineF(end - delta, end))
             for sign in (-1, 1):
-                lines.append(
-                    QLineF(end, end - delta * 0.31 + QPointF(delta.y(), -delta.x()) * (sign * 0.18))
-                )
+                lines.append(QLineF(end, end - delta * 0.31 + QPointF(delta.y(), -delta.x()) * (sign * 0.18)))
         c = QColor(self.w.colors["Стрелки E"])
         c.setAlpha(190)
         g.setPen(QPen(c, p.stroke))
@@ -353,6 +475,18 @@ class Canvas(QWidget):
         self.setFocus()
         w = self.w
         p = w.project
+        if e.button() == Qt.MiddleButton:
+            self.drag = ("pan", e.position(), self.cx, self.cy)
+            return
+        if w.tool == 9 and e.button() in (Qt.LeftButton, Qt.RightButton):
+            x, y = self.world(e.position())
+            if e.button() == Qt.LeftButton and (abs(x) > p.width / 2 or abs(y) > p.height / 2):
+                return
+            p.probe = [x, y] if e.button() == Qt.LeftButton else None
+            w.dirty = True
+            w.render(False, reuse=True)
+            self.update()
+            return
         if e.button() == Qt.RightButton:
             if w.tool in (4, 7):
                 self.finish()
@@ -371,13 +505,14 @@ class Canvas(QWidget):
                     for key in ("pos", "handle_in", "handle_out"):
                         u, v = (0, 0) if key == "pos" else node[key]
                         if math.dist(raw, (a + u + obj.x0, b + v + obj.y0)) * self.scale() < 6:
+                            if key == "pos" and e.modifiers() & Qt.AltModifier:
+                                node["handle_in"] = node["handle_out"] = (0.0, 0.0)
+                                w.refresh()
+                                return
                             self.drag = ("node", node, key)
                             return
             for obj in reversed(w.objects):
-                if (
-                    math.dist(raw, (obj.x0, obj.y0)) * self.scale()
-                    <= get_settings().display.pick_radius_px
-                ):
+                if math.dist(raw, (obj.x0, obj.y0)) * self.scale() <= get_settings().display.pick_radius_px:
                     w.select(obj)
                     self.drag = ("move", obj, raw[0] - obj.x0, raw[1] - obj.y0)
                     return
@@ -395,7 +530,8 @@ class Canvas(QWidget):
             w.add([obj])
         elif w.tool in (4, 7):
             if (
-                len(self.drawing) >= 2
+                not e.modifiers() & Qt.AltModifier
+                and len(self.drawing) >= 2
                 and math.dist(raw, self.drawing[0]["pos"]) * self.scale()
                 <= get_settings().display.closure_radius_px
             ):
@@ -408,6 +544,10 @@ class Canvas(QWidget):
                     if key != "pos" and (dx, dy) == (0, 0):
                         continue
                     if math.dist(raw, (a + dx, b + dy)) * self.scale() <= 5:
+                        if key == "pos" and e.modifiers() & Qt.AltModifier:
+                            node["handle_in"] = node["handle_out"] = (0.0, 0.0)
+                            self.update()
+                            return
                         self.drag = ("edit", node, key)
                         return
             self.drawing.append(dict(pos=(x, y), handle_in=(0.0, 0.0), handle_out=(0.0, 0.0)))
@@ -441,22 +581,14 @@ class Canvas(QWidget):
             elif d[0] == "node":
                 obj = w.selected
                 node, key = d[1:]
-                a, b = (0, 0) if key == "pos" else node["pos"]
-                node[key] = (x - obj.x0 - a, y - obj.y0 - b)
+                set_node(node, key, x - obj.x0, y - obj.y0, e.modifiers())
                 w.moving()
             elif d[0] == "draw" and math.dist(self.drawing[-1], (x, y)) * self.scale() > 2:
                 self.drawing.append((x, y))
             elif d[0] == "edit":
-                node, key = d[1:]
-                a, b = (0, 0) if key == "pos" else node["pos"]
-                node[key] = (x - a, y - b)
-                if key != "pos" and not e.modifiers() & Qt.AltModifier:
-                    node["handle_in" if key == "handle_out" else "handle_out"] = (a - x, b - y)
+                set_node(d[1], d[2], x, y, e.modifiers())
             elif d[0] == "handle":
-                node = self.drawing[-1]
-                a, b = node["pos"]
-                node["handle_in"] = (a - x, b - y)
-                node["handle_out"] = (x - a, y - b)
+                set_node(self.drawing[-1], "handle_out", x, y, e.modifiers())
         self.update()
 
     def mouseReleaseEvent(self, e: QMouseEvent) -> None:

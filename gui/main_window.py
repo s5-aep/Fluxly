@@ -11,6 +11,9 @@ from PySide6.QtCore import Qt, QTimer, QPointF
 from PySide6.QtGui import QPolygonF, QShortcut, QKeySequence, QCloseEvent
 from PySide6.QtWidgets import (
     QMainWindow,
+    QMenu,
+    QWidgetAction,
+    QPushButton,
     QVBoxLayout,
     QGridLayout,
     QFrame,
@@ -131,14 +134,35 @@ class Window(QMainWindow):
         mid.addWidget(footer)
         layers = QGridLayout()
         bar.addLayout(layers)
+        dropdown = QPushButton("Слои визуализации")
+        self.layer_menu = QMenu(dropdown)
+        self.layer_menu.setStyleSheet("QCheckBox {padding: 5px 16px;}")
+        dropdown.setMenu(self.layer_menu)
+        layers.addWidget(dropdown, 0, 0, 1, 2)
+
+        def add_layer(box: QCheckBox) -> None:
+            action = QWidgetAction(self.layer_menu)
+            action.setDefaultWidget(box)
+            self.layer_menu.addAction(action)
+
         self.checks = []
-        for i, title in enumerate(
-            ["φ  Потенциал", "E  Векторы", "Объекты", "Заряды", "Сетка", "Привязка"]
-        ):
+        for i, title in enumerate(["φ  Потенциал", "E  Векторы", "Объекты", "Заряды", "Сетка", "Привязка"]):
             c = QCheckBox(title)
             c.clicked.connect(self.visibility)
-            layers.addWidget(c, i // 2, i % 2)
+            if i != 5:
+                add_layer(c)
+            else:
+                layers.addWidget(c, 1, 0, 1, 2)
             self.checks.append(c)
+        self.lines = QCheckBox("Силовые линии")
+        self.lines.setToolTip("Направление поля E. Плотность и толщина меняются в параметрах проекта.")
+        self.lines.clicked.connect(self.toggle_lines)
+        add_layer(self.lines)
+        self.equip = QCheckBox("Эквипотенциали")
+        self.iso = QCheckBox("Изоклины")
+        for box in (self.equip, self.iso):
+            box.clicked.connect(self.toggle_lines)
+            add_layer(box)
         self.tick = edit("1", 58)
         layers.addWidget(label("Сетка, м", "hint"), 3, 0)
         layers.addWidget(self.tick, 3, 1)
@@ -146,7 +170,7 @@ class Window(QMainWindow):
         bar.addStretch()
         pre = QVBoxLayout()
         bar.addLayout(pre)
-        self.preview = QCheckBox("Предпросмотр")
+        self.preview = QCheckBox("Параметры предпросмотра")
         self.preview.clicked.connect(self.visibility)
         pre.addWidget(self.preview)
         self.quality = QComboBox()
@@ -197,6 +221,9 @@ class Window(QMainWindow):
         p = self.project
         for c, v in zip(self.checks, p.layers):
             c.setChecked(v)
+        self.equip.setChecked(p.equip)
+        self.iso.setChecked(p.iso)
+        self.lines.setChecked(p.lines)
         self.preview.setChecked(p.preview)
         self.quality.setCurrentIndex(p.quality)
         for e, v in zip(self.steps + [self.tick], [p.curve, p.body, p.grid, p.tick]):
@@ -213,13 +240,21 @@ class Window(QMainWindow):
     def fit(self) -> None:
         self.canvas.reset()
 
+    def toggle_lines(self) -> None:
+        self.project.equip = self.equip.isChecked()
+        self.project.iso = self.iso.isChecked()
+        self.project.lines = self.lines.isChecked()
+        self.dirty = True
+        self.canvas.update()
+        self.render(False, reuse=True)
+
     def visibility(self) -> None:
         self.project.layers = [b.isChecked() for b in self.checks]
         self.project.preview = self.preview.isChecked()
         self.enabled()
         self.dirty = True
         self.canvas.update()
-        if self.field is None and any(self.project.layers[:2]):
+        if self.field is None and self.project.has_field():
             self.render(False)
 
     def steps_changed(self) -> None:
@@ -311,9 +346,7 @@ class Window(QMainWindow):
         self.active_label.setText(TOOLS[i - 1])
         self.tools.button(i).setChecked(True)
         self.canvas.setFocus()
-        hint = (
-            "Тяните за центр объекта или пустое место. Колесо меняет масштаб, Home возвращает общий вид."
-        )
+        hint = "Тяните за центр объекта или пустое место. Колесо меняет масштаб, Home возвращает общий вид."
         if i in (4, 7):
             hint = "Щелчок ставит узел, протяжка задаёт ручки. ПКМ, Esc или Enter — завершить. Первый узел — замкнуть. Backspace — убрать узел."
         if i in (2, 3, 6):
@@ -322,6 +355,8 @@ class Window(QMainWindow):
             hint = "Рисуйте с зажатой левой кнопкой." + (
                 " Закончите в кружке у начала контура." if i == 8 else ""
             )
+        if i == 9:
+            hint = "ЛКМ — силовая линия и эквипотенциаль через точку. ПКМ — убрать точку."
         self.info.setText("   " + hint)
 
     def pick(self, row: int) -> None:
@@ -462,24 +497,22 @@ class Window(QMainWindow):
             self.render(True)
         self.canvas.update()
 
-    def render(self, draft: bool) -> None:
+    def render(self, draft: bool, *, reuse: bool = False) -> None:
         self.version += 1
         self.pending = None
         if self.worker and not draft:
             self.worker.stop.set()
         active = (
-            self.selected
-            if draft and self.canvas.drag and self.canvas.drag[0] in ("move", "node")
-            else None
+            self.selected if draft and self.canvas.drag and self.canvas.drag[0] in ("move", "node") else None
         )
         scene = self.engine.snapshot(
             ((o, self.step(o, draft)) for o in self.objects if not draft or self.visual[o][2]),
             draft,
             active,
         )
-        if self.field is None or not any(self.project.layers[:2]):
+        if self.field is None or not self.project.has_field():
             self.snapshot = scene
-        if not any(self.project.layers[:2]):
+        if not self.project.has_field():
             self.field = None
             self.elapsed.setText("Поле скрыто")
             return
@@ -499,6 +532,7 @@ class Window(QMainWindow):
             copy(p),
             self.colors.copy(),
             self.engine,
+            self.field if reuse and self.field and not self.field[-1] else None,
         )
         if not draft:
             self.elapsed.setText("Расчёт…")
@@ -526,7 +560,9 @@ class Window(QMainWindow):
     def failed(self, v: int, msg: str) -> None:
         if v == self.version:
             self.info.setText(msg)
-            self.elapsed.setText("Ошибка расчёта" if self.field is None else "Ошибка расчёта · предыдущий кадр")
+            self.elapsed.setText(
+                "Ошибка расчёта" if self.field is None else "Ошибка расчёта · предыдущий кадр"
+            )
 
     def finished(self) -> None:
         job = self.worker
@@ -597,9 +633,7 @@ class Window(QMainWindow):
         if self.worker or self.canvas.drag:
             self.info.setText("Дождитесь завершения расчёта перед экспортом PNG.")
             return
-        f, _ = QFileDialog.getSaveFileName(
-            self, "Снимок полотна", self.project.name + ".png", "PNG (*.png)"
-        )
+        f, _ = QFileDialog.getSaveFileName(self, "Снимок полотна", self.project.name + ".png", "PNG (*.png)")
         if f and not self.canvas.grab().save(f if f.lower().endswith(".png") else f + ".png", "PNG"):
             QMessageBox.warning(self, "Экспорт", "Не удалось записать изображение")
 

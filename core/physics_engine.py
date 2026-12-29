@@ -174,6 +174,10 @@ class PhysicsEngine:
         grid = self._grid_signature(x, y)
         return self._sum_grid(scene, "phi", grid, x, y, stop)[0].reshape(len(y), len(x))
 
+    def line_grid(self, scene: Scene, x: np.ndarray, y: np.ndarray, stop: Event) -> np.ndarray:
+        # Отдельный ключ защищает кэш стрелок при построении линий.
+        return self._sum_grid(scene, "lines", self._grid_signature(x, y), x, y, stop)
+
     def calculate_vectors(self, scene: Scene, x: np.ndarray, y: np.ndarray) -> np.ndarray:
         x, y = np.asarray(x, float).ravel(), np.asarray(y, float).ravel()
         grid = self._grid_signature(x, y)

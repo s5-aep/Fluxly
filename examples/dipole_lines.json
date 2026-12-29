@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "project": {
+    "name": "Новый проект",
+    "width": 15.0,
+    "height": 15.0,
+    "spacing": 38.0,
+    "lines": true,
+    "line_density": 18,
+    "line_width": 1.4,
+    "arrow": 16.0,
+    "stroke": 1.25,
+    "proportional": false,
+    "field_ref": 10.0,
+    "auto": true,
+    "percentile": 98.0,
+    "phi_min": -10.0,
+    "phi_max": 10.0,
+    "nonlinear": true,
+    "legend": true,
+    "curve": 0.1,
+    "body": 0.15,
+    "grid": 0.2,
+    "tick": 1.0,
+    "preview": true,
+    "quality": 1,
+    "custom": [
+      0.3,
+      0.45,
+      0.6
+    ],
+    "layers": [
+      true,
+      false,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "calculation": {
+    "discretization": {
+      "default_max_dl": 0.1,
+      "min_max_dl": 1e-06,
+      "max_curve_pieces": 20000,
+      "max_body_cells": 10000,
+      "max_geometry_points": 50000,
+      "rough_formula_points": 512,
+      "rough_bezier_points": 32
+    },
+    "refinement": {
+      "max_refinement_depth": 12,
+      "max_body_refinement_depth": 12,
+      "boundary_extra_depth": 1,
+      "curvature_tolerance": 0.01,
+      "max_jump_meters": 40.0,
+      "closure_tolerance": 1e-08
+    }
+  },
+  "objects": [
+    {
+      "data": {
+        "type": "PointCharge",
+        "name": "Заряд A",
+        "x0": -3.0,
+        "y0": 0.0,
+        "q": 1e-09,
+        "is_fixed": true
+      },
+      "own_step": false
+    },
+    {
+      "data": {
+        "type": "PointCharge",
+        "name": "Заряд B",
+        "x0": 3.0,
+        "y0": 0.0,
+        "q": -1e-09,
+        "is_fixed": true
+      },
+      "own_step": false
+    }
+  ]
+}

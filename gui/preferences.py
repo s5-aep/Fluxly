@@ -44,6 +44,11 @@ DEFAULT = {
     "Выделение": "#ffd786",
     "Узлы Безье": "#ffcd75",
     "Контур": "#d2e0f6",
+    "Силовые линии": "#fff1bd",
+    "Эквипотенциали": "#8cecff",
+    "Нулевой потенциал": "#ffffff",
+    "Изоклины": "#ff9fcd",
+    "Линии через точку": "#ffe060",
 }
 THEMES = {
     "Graphite": DEFAULT,
@@ -150,9 +155,15 @@ def colors_dialog(w) -> None:
         prefs = QSettings("Fluxly", "Palette")
         for i, v in enumerate(colors.values()):
             prefs.setValue(str(i), v)
+        recolor = any(
+            w.colors[k] != colors[k] for k in ("Ноль / полотно", "Положительный φ", "Отрицательный φ")
+        )
         w.colors = colors
         w.restyle()
-        w.refresh(False)
+        if recolor:
+            w.refresh(False)
+        else:
+            w.canvas.update()
 
 
 def project_dialog(w) -> None:
@@ -178,6 +189,35 @@ def project_dialog(w) -> None:
             ],
         ),
         (
+            "Силовые линии",
+            [
+                ("lines", "Показывать линии E"),
+                ("line_density", "Плотность (4–40)"),
+                ("line_width", "Толщина, пикс. (0,25–8)"),
+            ],
+        ),
+        (
+            "Эквипотенциали",
+            [
+                ("equip", "Показывать линии φ"),
+                ("level_count", "Авто · уровней (1–48)"),
+                ("volts", "Вручную, В · например -5 0 5"),
+                ("equip_width", "Толщина, пикс. (0,25–8)"),
+                ("highlight_zero", "Выделять нулевой уровень"),
+                ("equip_labels", "Подписывать значения"),
+            ],
+        ),
+        (
+            "Изоклины",
+            [
+                ("iso", "Показывать изоклины"),
+                ("angle_step", "Авто · шаг угла (4–180°)"),
+                ("angles", "Вручную, ° · например 0 45 90"),
+                ("iso_width", "Толщина, пикс. (0,25–8)"),
+                ("iso_labels", "Подписывать углы"),
+            ],
+        ),
+        (
             "Векторы E",
             [
                 ("spacing", "Расстояние, пикс."),
@@ -198,6 +238,9 @@ def project_dialog(w) -> None:
                 e.setChecked(value)
             else:
                 e = QLineEdit(str(value))
+            if k in ("volts", "angles"):
+                e.setPlaceholderText("Пусто — автоматически")
+                e.setToolTip("Числа через пробел, дробная часть через точку. До 48 значений.")
             edits[k] = e
             f.addRow(title, e)
         if name == "Потенциал φ":
@@ -231,7 +274,11 @@ def project_dialog(w) -> None:
                 k: (
                     e.isChecked()
                     if isinstance(e, QCheckBox)
-                    else e.text().strip() if k == "name" else float(e.text().replace(",", "."))
+                    else (
+                        e.text().strip()
+                        if k in ("name", "volts", "angles")
+                        else float(e.text().replace(",", "."))
+                    )
                 )
                 for k, e in edits.items()
             }
@@ -244,7 +291,37 @@ def project_dialog(w) -> None:
         w.sync()
         if (p.width, p.height) != (project.width, project.height):
             w.canvas.reset()
-        w.refresh()
+        style = (
+            "equip_width",
+            "iso_width",
+            "line_width",
+            "highlight_zero",
+            "iso_labels",
+            "equip_labels",
+            "spacing",
+            "arrow",
+            "stroke",
+            "field_ref",
+            "proportional",
+            "legend",
+        )
+        if replace(p, **{k: getattr(project, k) for k in style}) == project:
+            w.dirty = True
+            w.canvas.update()
+        elif (p.width, p.height, p.auto, p.percentile, p.phi_min, p.phi_max, p.nonlinear) == (
+            project.width,
+            project.height,
+            project.auto,
+            project.percentile,
+            project.phi_min,
+            project.phi_max,
+            project.nonlinear,
+        ):
+            w.dirty = True
+            w.render(False, reuse=True)
+            w.canvas.update()
+        else:
+            w.refresh()
         box.accept()
 
     actions = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)

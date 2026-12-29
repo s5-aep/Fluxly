@@ -47,6 +47,7 @@ TOOLS: list[str] = [
     "Фигура по формуле",
     "Фигура Безье",
     "Фигура от руки",
+    "Линии через точку",
 ]
 PRESETS: list[str] = [
     "Диполь",
@@ -85,6 +86,25 @@ class Project:
     width: float = 15.0
     height: float = 15.0
     spacing: float = 38.0
+    equip: bool = False
+    iso: bool = False
+    level_count: float = 11
+    volts: str = ""
+    angles: str = ""
+    angle_step: float = 30
+    equip_labels: bool = True
+    iso_labels: bool = True
+    highlight_zero: bool = True
+    equip_width: float = 1.15
+    iso_width: float = 1.15
+    probe: list[float] | None = None
+
+    def has_field(self) -> bool:
+        return bool(self.lines or self.iso or self.equip or self.probe or any(self.layers[:2]))
+
+    lines: bool = False
+    line_density: float = 18
+    line_width: float = 1.4
     arrow: float = 16.0
     stroke: float = 1.25
     proportional: bool = False
@@ -113,6 +133,43 @@ class Project:
         return [v * (1.5, 3.0, 6.0)[self.quality] for v in normal]
 
     def validate(self) -> None:
+        from core.contours import numbers
+
+        if any(
+            type(b) is not bool
+            for b in (self.equip, self.iso, self.equip_labels, self.iso_labels, self.highlight_zero)
+        ):
+            raise ValueError("Некорректные флаги линий")
+        for text in (self.volts, self.angles):
+            if type(text) is not str:
+                raise ValueError("Требуется строка уровней")
+            if text.strip():
+                numbers(text)
+        for val, low, high in (
+            (self.level_count, 1, 48),
+            (self.angle_step, 4, 180),
+            (self.equip_width, 0.25, 8),
+            (self.iso_width, 0.25, 8),
+        ):
+            if type(val) not in (int, float) or not low <= val <= high:
+                raise ValueError("Проверьте диапазоны параметров линий")
+        if self.level_count % 1:
+            raise ValueError("Количество уровней должно быть целым")
+        if self.probe is not None and (
+            not isinstance(self.probe, list)
+            or len(self.probe) != 2
+            or any(type(a) not in (int, float) or not math.isfinite(a) for a in self.probe)
+        ):
+            raise ValueError("Некорректная точка")
+        if (
+            type(self.lines) is not bool
+            or type(self.line_density) not in (int, float)
+            or type(self.line_width) not in (int, float)
+            or not 4 <= self.line_density <= 40
+            or self.line_density % 1
+            or not 0.25 <= self.line_width <= 8
+        ):
+            raise ValueError("Плотность линий — целое число от 4 до 40, толщина — от 0,25 до 8 пикселей.")
         if max(self.width, self.height) > 15:
             raise ValueError("Максимальный размер полотна — 15 × 15 м")
         if not all(type(v) is bool for v in (self.proportional, self.auto, self.nonlinear, self.legend)):
@@ -206,9 +263,7 @@ def load_project(path: str) -> tuple[Project, list[ChargeObject], AppSettings]:
         if hasattr(obj, "points") and (obj.points.ndim != 2 or obj.points.shape[1] != 2):
             raise ValueError("Неверные точки")
         if hasattr(obj, "mode") and obj.mode not in (
-            ["parametric", "polar"]
-            if isinstance(obj, BodyCharge)
-            else ["parametric", "explicit", "polar"]
+            ["parametric", "polar"] if isinstance(obj, BodyCharge) else ["parametric", "explicit", "polar"]
         ):
             raise ValueError("Неверный режим")
         objects.append(obj)
