@@ -18,6 +18,11 @@ import numpy as np
 from numba import njit, prange
 from numpy.typing import ArrayLike
 
+from .field_cache import FieldCache
+from .settings import get_settings
+from hashlib import blake2b
+from copy import copy
+from threading import Event
 from .constants import K_COULOMB
 from .objects import ChargeObject, AnalyticSource
 
@@ -73,12 +78,165 @@ def _sum_sources(
 
 
 # Для малых задач затраты на запуск параллельного цикла избыточны.
-_serial = njit(nogil=True)(_sum_sources)
-_parallel = njit(nogil=True, parallel=True)(_sum_sources)
+_serial = njit(cache=True, nogil=True)(_sum_sources)
+_parallel = njit(cache=True, nogil=True, parallel=True)(_sum_sources)
+
+
+@njit(cache=True, nogil=True)
+def _potential(x: np.ndarray, y: np.ndarray, sx: np.ndarray, sy: np.ndarray, q: np.ndarray) -> np.ndarray:
+    out = np.empty(x.size)
+    for i in range(x.size):
+        value = 0.0
+        for j in range(q.size):
+            dx = x[i] - sx[j]
+            dy = y[i] - sy[j]
+            r2 = dx * dx + dy * dy
+            if r2 == 0.0:
+                value = np.nan
+                break
+            value += q[j] / math.sqrt(r2)
+        out[i] = K_COULOMB * value
+    return out
+
+
+@dataclass(frozen=True)
+class Source:
+    owner: int
+    signature: tuple
+    data: tuple
+    analytic: Optional[AnalyticSource] = None
+
+
+@dataclass(frozen=True)
+class Scene:
+    sources: tuple[Source, ...]
+    draft: bool
+    moving: Optional[int]
+    epoch: int
 
 
 class PhysicsEngine:
-    """Суперпозиция полей элементов в плоскости z = 0. Кэша результатов нет."""
+    """Снимки сцены для интерактивного расчёта и независимый расчёт произвольных точек."""
+
+    def __init__(self) -> None:
+        self.cache = FieldCache()
+
+    def snapshot(
+        self,
+        items: Iterable[tuple[ChargeObject, float]],
+        draft: bool,
+        moving: Optional[ChargeObject] = None,
+    ) -> Scene:
+        sources: list[Source] = []
+        for obj, h in items:
+            if isinstance(obj, AnalyticSource):
+                if obj.is_valid:
+                    sources.append(Source(id(obj), tuple(obj.to_dict().items()), (), copy(obj)))
+                continue
+            x, y, q = obj.get_elements(h)
+            if not len(q):
+                continue
+            use = q != 0
+            data = (x[use], y[use], q[use])
+            fingerprint = blake2b(digest_size=24)
+            for a in data:
+                a.setflags(write=False)
+                fingerprint.update(a)
+            sources.append(Source(id(obj), (fingerprint.digest(),), data))
+        epoch = self.cache.begin(
+            {src.owner for src in sources}, get_settings().performance, moving is not None
+        )
+        return Scene(tuple(sources), draft, id(moving) if moving is not None else None, epoch)
+
+    def calculate_point(self, scene: Scene, x: float, y: float) -> np.ndarray:
+        a, b = np.array([x], float), np.array([y], float)
+        result = np.zeros((3, 1))
+        for src in scene.sources:
+            if src.analytic is not None:
+                result += np.asarray(src.analytic.contribution(a, b))
+            else:
+                v, gx, gy = _serial(a, b, *src.data)
+                result[0] += v
+                result[1] -= gx
+                result[2] -= gy
+        return result
+
+    @staticmethod
+    def _grid_signature(x: np.ndarray, y: np.ndarray) -> tuple:
+        return tuple(
+            (a.shape, a.dtype.str, blake2b(a.tobytes(), digest_size=16).digest()) for a in (x, y)
+        )
+
+    def calculate_potential(
+        self, scene: Scene, x: np.ndarray, y: np.ndarray, stop: Optional[Event] = None
+    ) -> np.ndarray:
+        x, y = np.asarray(x, float).ravel(), np.asarray(y, float).ravel()
+        grid = self._grid_signature(x, y)
+        return self._sum_grid(scene, "phi", grid, x, y, stop)[0].reshape(len(y), len(x))
+
+    def calculate_vectors(self, scene: Scene, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        x, y = np.asarray(x, float).ravel(), np.asarray(y, float).ravel()
+        grid = self._grid_signature(x, y)
+        if len(x) != len(y):
+            raise ValueError("Ожидались пары координат")
+        return self._sum_grid(scene, "E", grid, x, y, None)
+
+    def _sum_grid(
+        self, scene: Scene, kind: str, grid: tuple, x: np.ndarray, y: np.ndarray, stop: Optional[Event]
+    ) -> np.ndarray:
+        """Карта использует равномерные оси, стрелки используют пары координат."""
+        phi = kind == "phi"
+        shape = (1, len(x) * len(y)) if phi else (2, len(x))
+
+        def contribution(src: Source) -> np.ndarray:
+            key = (src.owner, kind)
+            sig = (grid, src.signature)
+            saved = self.cache.read(scene.draft, key, sig)
+            if saved is not None:
+                return saved
+            out = np.empty(shape)
+            count = 0 if src.analytic else len(src.data[2])
+            chunk = max(8, min(65536, 3000000 // max(1, count)))
+            for start in range(0, shape[1], chunk):
+                if stop is not None and stop.is_set():
+                    raise InterruptedError
+                sl = slice(start, min(start + chunk, shape[1]))
+                if phi:
+                    ids = np.arange(sl.start, sl.stop)
+                    a, b = x[ids % len(x)], y[ids // len(x)]
+                else:
+                    a, b = x[sl], y[sl]
+                if src.analytic:
+                    v, ex, ey = src.analytic.contribution(a, b)
+                    if phi:
+                        out[0, sl] = v
+                    else:
+                        out[:, sl] = ex, ey
+                elif phi:
+                    out[0, sl] = _potential(a, b, *src.data)
+                else:
+                    _, gx, gy = _serial(a, b, *src.data)
+                    out[:, sl] = -gx, -gy
+            self.cache.write(scene.epoch, scene.draft, key, sig, out)
+            return out
+
+        static = tuple(s for s in scene.sources if s.owner != scene.moving)
+        sig = (grid, tuple((s.owner, s.signature) for s in static))
+        aggregate = scene.moving is not None and len(static) > 1
+        key = (None, kind)
+        total = self.cache.read(scene.draft, key, sig) if aggregate else None
+        if total is None:
+            total = np.zeros(shape)
+            for src in static:
+                if stop is not None and stop.is_set():
+                    raise InterruptedError
+                total += contribution(src)
+            if aggregate:
+                self.cache.write(scene.epoch, scene.draft, key, sig, total)
+        for src in scene.sources:
+            if src.owner == scene.moving:
+                return total + contribution(src)
+        return total
 
     def calculate_field(
         self,

@@ -39,6 +39,9 @@ class RefinementSettings:
 
 @dataclass(frozen=True)
 class PerformanceSettings:
+    field_cache: bool = True
+    preview_cache: bool = True
+    field_cache_mib: int = 256
     object_cache_size: int = 3
     formula_cache_size: int = 256
 

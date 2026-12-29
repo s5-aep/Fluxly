@@ -1,0 +1,14 @@
+[project]
+name = "fluxly"
+version = "1.0.0"
+description = "Моделирование электростатических полей от заряженных кривых и фигур"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "numpy>=1.26,<3",
+  "numba>=0.60",
+  "sympy>=1.12",
+  "PySide6-Essentials>=6.6,<7",
+]
+
+[tool.uv]
+package = false

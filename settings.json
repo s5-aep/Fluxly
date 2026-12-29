@@ -1,0 +1,36 @@
+{
+    "discretization": {
+        "default_max_dl": 0.1,
+        "min_max_dl": 1e-06,
+        "max_curve_pieces": 20000,
+        "max_body_cells": 10000,
+        "max_geometry_points": 50000,
+        "rough_formula_points": 512,
+        "rough_bezier_points": 32
+    },
+    "refinement": {
+        "max_refinement_depth": 12,
+        "max_body_refinement_depth": 12,
+        "boundary_extra_depth": 1,
+        "curvature_tolerance": 0.01,
+        "max_jump_meters": 40.0,
+        "closure_tolerance": 1e-08
+    },
+    "performance": {
+        "field_cache": true,
+        "preview_cache": true,
+        "field_cache_mib": 256,
+        "object_cache_size": 3,
+        "formula_cache_size": 256
+    },
+    "display": {
+        "max_visible_curve_points": 1000,
+        "max_visible_body_points": 1500,
+        "target_fps": 60,
+        "handle_radius_px": 7,
+        "pick_radius_px": 14,
+        "closure_radius_px": 12,
+        "show_grid": true,
+        "show_elements": true
+    }
+}

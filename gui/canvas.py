@@ -16,7 +16,7 @@ from PySide6.QtGui import (
     QFont,
 )
 from PySide6.QtWidgets import QWidget
-from core.physics_engine import _serial
+from core.physics_engine import Scene
 from core.settings import get_settings
 from core.objects import (
     AnalyticSource,
@@ -39,12 +39,17 @@ class Canvas(QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMinimumSize(320, 250)
         self.cursor_xy: tuple[float, float] = (0.0, 0.0)
-        self._sources: tuple | None = None
+        self._sources: Scene | None = None
         self._pitch: float = 0.0
         self._vectors: dict[tuple[int, int], tuple[float, float]] = {}
         self.reset()
 
+    def clear_vectors(self) -> None:
+        self._sources = None
+        self._vectors.clear()
+
     def reset(self) -> None:
+        self.clear_vectors()
         self.zoom: float = 1.0
         self.cx = self.cy = 0.0
         self.cancel()
@@ -291,7 +296,7 @@ class Canvas(QWidget):
     def vectors(self, g: QPainter) -> None:
         """Узлы привязаны к началу мировых координат. При сдвиге считаем только новые."""
         p = self.w.project
-        snapshot: tuple | None = self.w.snapshot
+        snapshot: Scene | None = self.w.snapshot
         if snapshot is None:
             return
         k: float = self.scale()
@@ -314,13 +319,8 @@ class Canvas(QWidget):
         missing: list[tuple[int, int]] = [key for key in nodes if key not in cache]
         if missing:
             x, y = np.asarray(missing, dtype=float).T.copy() * step
-            sx, sy, q, analytic = snapshot
-            _, gx, gy = _serial(x, y, sx, sy, q)
-            for source in analytic:
-                _, ex, ey = source.contribution(x, y)
-                gx -= ex
-                gy -= ey
-            cache.update(zip(missing, zip(-gx, -gy)))
+            ex, ey = self.w.engine.calculate_vectors(snapshot, x, y)
+            cache.update(zip(missing, zip(ex, ey)))
             if len(cache) > 2 * len(nodes):
                 self._vectors = cache = {key: cache[key] for key in nodes}
 
@@ -465,7 +465,7 @@ class Canvas(QWidget):
         kind = self.drag[0]
         self.drag = None
         if kind in ("move", "node"):
-            self.w.refresh()
+            self.w.refresh(after_drag=True)
         if kind == "draw":
             if len(self.drawing) < 2:
                 self.cancel()
